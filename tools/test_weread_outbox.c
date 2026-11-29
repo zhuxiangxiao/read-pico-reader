@@ -267,17 +267,30 @@ int main(int argc,char **argv){
         strcpy(delta.summary,"long-read");bool noted=false;
         assert(weread_progress_store(id,&delta,true,1700000200,&noted)==ESP_OK&&noted);
         assert(weread_progress_outbox_report(id,90000,1700000300,&p)==ESP_OK);
-        assert(last_sent_reading_time==86400&&p.dirty&&!p.position_pending&&p.time_pending&&p.reading_time==3605);
+        assert(last_sent_reading_time==86400&&p.dirty&&!p.position_pending&&p.time_pending&&p.overflow_time==3605&&p.reading_time==0);
         int64_t pass1_min=last_hour_min;
         assert(pass1_min>0&&writes==1&&time_writes==0);
+        // Save more active reading time at a newer timestamp while overflow remainder awaits drain
+        weread_progress_t extra={.reading_time=10};bool extra_noted=false;
+        assert(weread_progress_store(id,&extra,false,1700000350,&extra_noted)==ESP_OK&&extra_noted);
+        assert(extra.overflow_time==3605&&extra.reading_time==10&&extra.time_pending);
+        // Edition change before time-only remainder drains must reject without sending or clearing remainder
+        cloud.book_version=101;
+        assert(weread_progress_outbox_report(id,90001,1700000360,&p)==WEREAD_ERR_VERSION&&time_writes==0);
+        assert(p.dirty&&!p.position_pending&&p.time_pending&&p.overflow_time==3605&&p.reading_time==10);
+        cloud.book_version=100;
         // Simulate another device rewinding cloud position before the overflow time-only drain
         cloud.chapter_offset=15;
         char next[64];
-        assert(weread_progress_outbox_next(next,sizeof(next),1700000301)==ESP_OK&&!strcmp(next,id));
-        assert(weread_progress_outbox_report(id,90001,1700000301,&p)==ESP_OK);
+        assert(weread_progress_outbox_next(next,sizeof(next),1700000400)==ESP_OK&&!strcmp(next,id));
+        assert(weread_progress_outbox_report(id,90002,1700000400,&p)==ESP_OK);
         assert(writes==1&&time_writes==1&&cloud.chapter_offset==15);
         assert(last_sent_reading_time==3605&&last_hour_max>0&&last_hour_max<pass1_min);
-        assert(!p.dirty&&!p.position_pending&&!p.time_pending&&p.reading_time==0);
+        assert(p.dirty&&!p.position_pending&&p.time_pending&&p.overflow_time==0&&p.reading_time==10);
+        assert(weread_progress_outbox_report(id,90003,1700000401,&p)==ESP_OK);
+        assert(writes==1&&time_writes==2&&cloud.chapter_offset==15);
+        assert(last_sent_reading_time==10);
+        assert(!p.dirty&&!p.position_pending&&!p.time_pending&&p.reading_time==0&&p.overflow_time==0);
     }else assert(false);
     weread_progress_outbox_reset();weread_shelf_clear();puts(argv[2]);return 0;
 }

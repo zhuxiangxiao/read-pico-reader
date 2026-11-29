@@ -1099,11 +1099,11 @@ static esp_err_t scan_book_cache(const char *id) {
                     pause_ms(4);
                 }
             } else {
-                // Always verify backup-only (.json.previous) manifests individually instead of batch-marking.
+                // Always verify every legacy entry excluded by the batch fast path individually.
                 for (size_t i = 0; i < total; ++i) {
                     size_t byte = i >> 3u;
                     uint8_t mask = (uint8_t)(1u << (i & 7u));
-                    if (!((flat_man_bits[byte] & ~flat_primary_bits[byte]) & mask)) continue;
+                    if (!(flat_man_bits[byte] & mask)) continue;
                     if (book_cache_bit(id, i)) continue;
                     if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                     uint32_t uid = book_cache_uid_for(id, i, NULL);

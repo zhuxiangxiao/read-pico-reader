@@ -193,11 +193,11 @@ static bool progress_equal(const weread_progress_t *a,const weread_progress_t *b
         a->dirty==b->dirty&&a->position_pending==b->position_pending&&a->time_pending==b->time_pending&&
         a->revision==b->revision&&a->base_uid==b->base_uid&&a->base_index==b->base_index&&
         a->base_offset==b->base_offset&&a->base_version==b->base_version&&a->time_end_at==b->time_end_at&&
-        a->base_known==b->base_known&&a->sync_conflict==b->sync_conflict&&a->retry_after==b->retry_after&&
-        a->retry_count==b->retry_count&&!strcmp(a->summary,b->summary);
+        a->overflow_time==b->overflow_time&&a->base_known==b->base_known&&a->sync_conflict==b->sync_conflict&&
+        a->retry_after==b->retry_after&&a->retry_count==b->retry_count&&!strcmp(a->summary,b->summary);
 }
 static bool outbox_work_pending(const weread_progress_t *p){
-    return p&&p->dirty&&(p->position_pending||(p->time_pending&&p->reading_time>0))&&!p->sync_conflict;
+    return p&&p->dirty&&(p->position_pending||(p->time_pending&&(p->overflow_time>0||p->reading_time>0)))&&!p->sync_conflict;
 }
 static uint32_t prev_disjoint_hour_end(int64_t end_ts,uint32_t sent_rt){
     int64_t chunk_start=end_ts>(int64_t)sent_rt?(end_ts-(int64_t)sent_rt):1;
@@ -240,7 +240,7 @@ static bool decode(const cJSON *o, weread_progress_t *p, bool unread) {
     const cJSON *tpending=cJSON_GetObjectItemCaseSensitive(o,"timePending");
     if(tpending&&!cJSON_IsBool(tpending))return false;
     p->time_pending=tpending&&cJSON_IsTrue(tpending);
-    if(!field(o,"timeEndAt",&p->time_end_at,false))return false;
+    if(!field(o,"timeEndAt",&p->time_end_at,false)||!field(o,"overflowTime",&p->overflow_time,false))return false;
     const cJSON *sync=cJSON_GetObjectItemCaseSensitive(o,"sync");
     if(sync){
         if(!cJSON_IsObject(sync)||!field(sync,"revision",&p->revision,true)||
@@ -263,6 +263,7 @@ static cJSON *encode(const weread_progress_t *p) {
     if (!cJSON_AddBoolToObject(o,"positionPending",p->position_pending) ||
         (p->time_pending && !cJSON_AddBoolToObject(o,"timePending",true)) ||
         (p->time_end_at && !cJSON_AddNumberToObject(o,"timeEndAt",(double)p->time_end_at)) ||
+        (p->overflow_time && !cJSON_AddNumberToObject(o,"overflowTime",(double)p->overflow_time)) ||
         !cJSON_AddNumberToObject(o, "chapterUid", p->chapter_uid) ||
         !cJSON_AddNumberToObject(o, "chapterIdx", p->chapter_index) ||
         !cJSON_AddNumberToObject(o, "chapterOffset", p->chapter_offset) ||
@@ -637,7 +638,7 @@ esp_err_t weread_progress_sync_version(const char *id, weread_progress_t *local,
     if (!have_local) {
         *local = *cloud; local->reading_time = 0; local->pending_pages = 0;
         local->dirty = local->position_pending = local->time_pending = local->sync_conflict = false;
-        local->time_end_at = 0;
+        local->time_end_at = 0; local->overflow_time = 0;
         if (local->chapter_uid) err = save(id, local);
     } else if (weread_progress_ahead(cloud, local)) {
         // 云端进度严格领先：自动采用云端位置，取消二选一冲突弹窗。/ Cloud is strictly ahead: adopt cloud automatically without prompting.
@@ -645,7 +646,7 @@ esp_err_t weread_progress_sync_version(const char *id, weread_progress_t *local,
         *local = *cloud;
         local->reading_time = 0; local->pending_pages = 0;
         local->dirty = local->position_pending = local->time_pending = local->sync_conflict = false;
-        local->time_end_at = 0;
+        local->time_end_at = 0; local->overflow_time = 0;
         local->retry_after = 0; local->retry_count = 0; local->revision = rev;
         err = save(id, local);
     } else {
@@ -675,7 +676,7 @@ esp_err_t weread_progress_checkpoint(const char *id,const weread_progress_t *p){
        old->chapter_offset==p->chapter_offset&&old->progress==p->progress&&old->book_version==p->book_version&&
        old->reading_time==p->reading_time&&old->pending_pages==p->pending_pages&&old->updated_at==p->updated_at&&
        old->last_report_ms==p->last_report_ms&&old->dirty==p->dirty&&old->position_pending==p->position_pending&&
-       old->time_pending==p->time_pending&&old->time_end_at==p->time_end_at&&
+       old->time_pending==p->time_pending&&old->time_end_at==p->time_end_at&&old->overflow_time==p->overflow_time&&
        old->base_known==p->base_known&&old->base_uid==p->base_uid&&old->base_index==p->base_index&&old->base_offset==p->base_offset&&
        old->base_version==p->base_version&&old->sync_conflict==p->sync_conflict&&old->revision==p->revision&&
        old->retry_after==p->retry_after&&old->retry_count==p->retry_count&&!strcmp(old->summary,p->summary))return ESP_OK;
@@ -693,8 +694,12 @@ esp_err_t weread_progress_select(const char *id, const weread_progress_t *p, boo
     if(from_cloud){baseline(selected,p);if(p->base_known)selected->base_version=p->base_version;}
     else if(!strcmp(s_observed.id,id)&&s_observed.session==session_stamp())baseline(selected,&s_observed.cloud);
     selected->position_pending=!from_cloud;
-    selected->time_pending=false;selected->time_end_at=0;
-    if (from_cloud) selected->pending_pages = selected->reading_time = 0;
+    if (from_cloud) {
+        selected->pending_pages = selected->reading_time = selected->overflow_time = selected->time_end_at = 0;
+        selected->time_pending = false;
+    } else {
+        selected->time_pending = (selected->overflow_time > 0);
+    }
     s_rescue_choice=true;
     esp_err_t err=weread_progress_checkpoint(id,selected);
     s_rescue_choice=false;return err;
@@ -703,7 +708,7 @@ esp_err_t weread_progress_note_time(const char *id,uint32_t seconds,uint64_t tim
     if(timestamp>9007199254740991ULL)return ESP_ERR_INVALID_ARG;
     weread_progress_t p;esp_err_t err=weread_progress_load(id,&p);if(err!=ESP_OK)return err;
     p.reading_time=seconds>UINT32_MAX-p.reading_time?UINT32_MAX:p.reading_time+seconds;
-    if(seconds){p.dirty=true;p.updated_at=timestamp;p.time_end_at=0;p.revision=next_revision(p.revision);}
+    if(seconds){p.dirty=true;p.updated_at=timestamp;p.revision=next_revision(p.revision);}
     return save(id,&p);
 }
 esp_err_t weread_progress_note(const char *id, uint32_t uid, uint32_t index, uint32_t offset,
@@ -713,7 +718,7 @@ esp_err_t weread_progress_note(const char *id, uint32_t uid, uint32_t index, uin
     p.chapter_uid = uid; p.chapter_index = index; p.chapter_offset = offset; p.progress = percent;
     p.reading_time = seconds > UINT32_MAX - p.reading_time ? UINT32_MAX : p.reading_time + seconds;
     p.pending_pages = pages > UINT32_MAX - p.pending_pages ? UINT32_MAX : p.pending_pages + pages;
-    p.updated_at = timestamp; p.dirty = p.position_pending = true;p.time_pending = false; p.time_end_at = 0;p.revision=next_revision(p.revision);
+    p.updated_at = timestamp; p.dirty = p.position_pending = true;p.time_pending = (p.overflow_time > 0); p.revision=next_revision(p.revision);
     wr_display_copy(p.summary, sizeof(p.summary), summary ? summary : "");
     weread_book_t book; if (weread_shelf_find(id, &book)) p.book_version = book.book_version;
     return save(id, &p);
@@ -918,7 +923,7 @@ static esp_err_t report_saved(const char *id,weread_progress_t *saved,bool force
         return err;
     }
     s_retry_id[0] = 0;
-    p.dirty = p.position_pending = p.time_pending = false; p.reading_time = 0; p.pending_pages = 0; p.time_end_at = 0; p.last_report_ms = now;baseline(&p,&p);
+    p.dirty = p.position_pending = p.time_pending = false; p.reading_time = 0; p.pending_pages = 0; p.time_end_at = 0; p.overflow_time = 0; p.last_report_ms = now;baseline(&p,&p);
     err=save(id, &p);if(err==ESP_OK)*saved=p;return err;
 }
 esp_err_t weread_progress_report(const char *id,bool force,uint64_t now){WR_GUARD;
@@ -938,11 +943,9 @@ static esp_err_t store_sample_core(const char *id,weread_progress_t *sample,bool
     if(moved){
         if(!sample->chapter_uid||sample->progress>100||!memchr(sample->summary,0,sizeof(sample->summary)))return ESP_ERR_INVALID_ARG;
         p->chapter_uid=sample->chapter_uid;p->chapter_index=sample->chapter_index;p->chapter_offset=sample->chapter_offset;p->progress=sample->progress;
-        wr_display_copy(p->summary,sizeof(p->summary),sample->summary);p->position_pending=true;p->time_pending=false;p->time_end_at=0;
+        wr_display_copy(p->summary,sizeof(p->summary),sample->summary);p->position_pending=true;p->time_pending=(p->overflow_time>0);
         uint32_t version=bound?content_version:weread_shelf_book_version(id);if(bound||version)p->book_version=version;
         p->pending_pages=sample->pending_pages>UINT32_MAX-p->pending_pages?UINT32_MAX:p->pending_pages+sample->pending_pages;
-    } else if (sample->reading_time) {
-        p->time_end_at = 0;
     }
     p->reading_time=sample->reading_time>UINT32_MAX-p->reading_time?UINT32_MAX:p->reading_time+sample->reading_time;
     if(moved||sample->reading_time){p->updated_at=timestamp;p->dirty=true;p->revision=next_revision(p->revision);err=save_ex(id,p,rescue_absent,owner_verified);if(err!=ESP_OK)return err;}
@@ -1002,10 +1005,8 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
     if(moved){
         if(!w->delta.chapter_uid||w->delta.progress>100||!memchr(w->delta.summary,0,sizeof(w->delta.summary)))return ESP_ERR_INVALID_ARG;
         w->next.chapter_uid=w->delta.chapter_uid;w->next.chapter_index=w->delta.chapter_index;w->next.chapter_offset=w->delta.chapter_offset;w->next.progress=w->delta.progress;
-        w->next.book_version=version;w->next.position_pending=true;w->next.time_pending=false;w->next.time_end_at=0;wr_display_copy(w->next.summary,sizeof(w->next.summary),w->delta.summary);
+        w->next.book_version=version;w->next.position_pending=true;w->next.time_pending=(w->next.overflow_time>0);wr_display_copy(w->next.summary,sizeof(w->next.summary),w->delta.summary);
         w->next.pending_pages=w->delta.pending_pages>UINT32_MAX-w->next.pending_pages?UINT32_MAX:w->next.pending_pages+w->delta.pending_pages;
-    } else if (w->delta.reading_time) {
-        w->next.time_end_at = 0;
     }
     w->next.reading_time=w->delta.reading_time>UINT32_MAX-w->next.reading_time?UINT32_MAX:w->next.reading_time+w->delta.reading_time;
     w->next.updated_at=timestamp;w->next.dirty=true;w->next.revision=next_revision(w->next.revision);w->record.desired=w->next;
@@ -1114,32 +1115,49 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         esp_err_t err=weread_progress_load(id,&sent);if(err!=ESP_OK)return err;*out=sent;
         err=rescue_restore(id,&sent);if(err!=ESP_ERR_NOT_FOUND&&err!=ESP_OK)
             return outbox_failure(id,&session,&sent,err,now,out);
-        if(!sent.dirty||(!sent.position_pending&&!(sent.time_pending&&sent.reading_time>0)))return ESP_OK;
+        if(!sent.dirty||(!sent.position_pending&&!(sent.time_pending&&(sent.overflow_time>0||sent.reading_time>0))))return ESP_OK;
         if(sent.sync_conflict)return WEREAD_ERR_PROGRESS_CONFLICT;
         if(sent.retry_after>now&&sent.retry_after-now<=300)return ESP_ERR_TIMEOUT;
     }
     if(!sent.position_pending&&sent.time_pending){
+        weread_progress_t cloud;uint32_t version=0;
+        esp_err_t err=fetch_progress(id,&cloud,&version,NULL,&session,false);
+        if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
+        bool wrong_version=sent.book_version!=version||(cloud.book_version&&sent.book_version!=cloud.book_version);
+        if(wrong_version)return outbox_failure(id,&session,&sent,WEREAD_ERR_VERSION,now,out);
+        bool sending_overflow=(sent.overflow_time>0);
+        weread_progress_t chunk=sent;
+        if(sending_overflow)chunk.reading_time=sent.overflow_time;
+        else chunk.time_end_at=0;
         int64_t used_end_ts=0;
-        esp_err_t err=send_time_only(id,&sent,&session,&used_end_ts);
+        err=send_time_only(id,&chunk,&session,&used_end_ts);
         if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
         { WR_GUARD;
             if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
             weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
             if(latest.sync_conflict)return ESP_ERR_INVALID_STATE;
-            uint32_t acked_rt=sent.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
-                ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.reading_time;
-            uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
-            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
-            if(latest.revision==sent.revision){
-                latest.position_pending=false;
-                latest.time_pending=(latest.reading_time>0);
-                latest.dirty=latest.time_pending;
-                latest.time_end_at=latest.time_pending?next_end:0u;
+            if(sending_overflow){
+                uint32_t acked_rt=sent.overflow_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+                    ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.overflow_time;
+                uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
+                latest.overflow_time=latest.overflow_time>=acked_rt?latest.overflow_time-acked_rt:0u;
+                latest.time_end_at=latest.overflow_time?next_end:0u;
             }else{
-                latest.dirty=latest.position_pending||(latest.reading_time>0);
-                if(!latest.reading_time){latest.time_pending=false;latest.time_end_at=0;}
-                else if(!latest.position_pending&&latest.updated_at==sent.updated_at)latest.time_end_at=next_end;
+                uint32_t sent_rt=sent.reading_time;
+                uint32_t acked_rt=sent_rt>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+                    ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent_rt;
+                uint32_t overflow_rem=sent_rt-acked_rt;
+                latest.reading_time=latest.reading_time>=sent_rt?latest.reading_time-sent_rt:0u;
+                if(overflow_rem>0){
+                    uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
+                    latest.overflow_time=overflow_rem>UINT32_MAX-latest.overflow_time
+                        ?UINT32_MAX:latest.overflow_time+overflow_rem;
+                    if(!latest.time_end_at||next_end<latest.time_end_at)latest.time_end_at=next_end;
+                }
             }
+            if(latest.revision==sent.revision)latest.position_pending=false;
+            latest.time_pending=(latest.overflow_time>0)||(!latest.position_pending&&latest.reading_time>0);
+            latest.dirty=latest.position_pending||latest.time_pending||(latest.reading_time>0);
             latest.last_report_ms=now_ms;latest.retry_after=0;latest.retry_count=0;
             err=save(id,&latest);if(err==ESP_OK)*out=latest;
         }
@@ -1167,7 +1185,7 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             baseline(&cloud,&cloud);if(version)cloud.base_version=version;
             latest=cloud;latest.reading_time=0;latest.pending_pages=0;
             latest.dirty=latest.position_pending=latest.time_pending=latest.sync_conflict=false;
-            latest.time_end_at=0;
+            latest.time_end_at=0;latest.overflow_time=0;
             latest.retry_after=0;latest.retry_count=0;latest.last_report_ms=now_ms;
             latest.revision=rev;
             err=save(id,&latest);
@@ -1191,7 +1209,10 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         }
     }
     if(resolved){
-        for (unsigned chunk = 0; chunk < 7u && time_snap.reading_time > 0; ++chunk) {
+        uint32_t overflow_rt=time_snap.overflow_time, overflow_end=time_snap.time_end_at;
+        time_snap.overflow_time=0; time_snap.time_end_at=0;
+        unsigned chunk=0;
+        for(;chunk<7u&&time_snap.reading_time>0;++chunk){
             int64_t used_end_ts=0;
             esp_err_t terr=send_time_only(id,&time_snap,&session,&used_end_ts);
             if(terr!=ESP_OK){
@@ -1203,12 +1224,30 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             time_snap.reading_time-=sent_rt;
             if(time_snap.reading_time>0)time_snap.time_end_at=prev_disjoint_hour_end(used_end_ts,sent_rt);
         }
+        if(overflow_rt>0){
+            time_snap.reading_time=overflow_rt;
+            time_snap.time_end_at=overflow_end;
+            for(;chunk<7u&&time_snap.reading_time>0;++chunk){
+                int64_t used_end_ts=0;
+                esp_err_t terr=send_time_only(id,&time_snap,&session,&used_end_ts);
+                if(terr!=ESP_OK){
+                    ESP_LOGW("weread","overflow time-only skipped on cloud ahead id=%s err=%d",id,(int)terr);
+                    break;
+                }
+                uint32_t sent_rt=time_snap.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+                    ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:time_snap.reading_time;
+                time_snap.reading_time-=sent_rt;
+                if(time_snap.reading_time>0)time_snap.time_end_at=prev_disjoint_hour_end(used_end_ts,sent_rt);
+            }
+        }
         return ESP_OK;
     }
     bool time_only_ok=false;
     int64_t used_end_ts=0;
+    weread_progress_t pos_chunk=sent;
+    pos_chunk.time_end_at=0;
     if(send_same_time){
-        esp_err_t terr=send_time_only(id,&sent,&session,&used_end_ts);
+        esp_err_t terr=send_time_only(id,&pos_chunk,&session,&used_end_ts);
         if(terr==ESP_ERR_INVALID_STATE)return outbox_failure(id,&session,&sent,terr,now,out);
         if(terr!=ESP_OK){
             ESP_LOGW("weread","time-only upload skipped on equal pos id=%s err=%d",id,(int)terr);
@@ -1216,29 +1255,34 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             time_only_ok=true;
         }
     }else{
-        err=send_progress(id,&sent,&session,&used_end_ts);
+        err=send_progress(id,&pos_chunk,&session,&used_end_ts);
         if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
     }
     { WR_GUARD;
         if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
         weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
         if(!latest.position_pending||latest.sync_conflict||!same_baseline(&latest,&sent))return ESP_ERR_INVALID_STATE;
-        uint32_t acked_rt=(!send_same_time||time_only_ok)&&sent.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
-            ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.reading_time;
-        uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
+        uint32_t sent_rt=sent.reading_time;
+        uint32_t acked_rt=(!send_same_time||time_only_ok)&&sent_rt>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+            ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent_rt;
+        uint32_t overflow_rem=sent_rt-acked_rt;
+        uint32_t next_end=acked_rt?prev_disjoint_hour_end(used_end_ts,acked_rt):0u;
+        latest.reading_time=latest.reading_time>=sent_rt?latest.reading_time-sent_rt:0u;
+        if(overflow_rem>0){
+            latest.overflow_time=overflow_rem>UINT32_MAX-latest.overflow_time
+                ?UINT32_MAX:latest.overflow_time+overflow_rem;
+            if(!latest.time_end_at||next_end<latest.time_end_at)latest.time_end_at=next_end;
+        }
         if(latest.revision==sent.revision){
-            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
             latest.pending_pages=0;
             latest.position_pending=false;
-            latest.time_pending=(latest.reading_time>0);
+            latest.time_pending=(latest.overflow_time>0||latest.reading_time>0);
             latest.dirty=latest.time_pending;
-            latest.time_end_at=latest.time_pending?next_end:0u;
         }else{
-            // 只核销已确认的样本；较新的位置和累计读秒继续排队。/ Acknowledge only the sent sample, retaining newer navigation and time.
-            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
-            latest.pending_pages=latest.pending_pages>=sent.pending_pages?latest.pending_pages-sent.pending_pages:0;
-            if(!latest.reading_time){latest.time_pending=false;latest.time_end_at=0;}
-            else if(acked_rt==WEREAD_EINK_MAX_UPLOAD_READING_TIME&&latest.updated_at==sent.updated_at)latest.time_end_at=next_end;
+            // 只核销已确认的样本；较新的位置、累计读秒和溢出窗口继续排队。/ Acknowledge only the sent sample, retaining newer navigation, reading time, and overflow window.
+            latest.pending_pages=latest.pending_pages>=sent.pending_pages?latest.pending_pages-sent.pending_pages:0u;
+            latest.time_pending=(latest.overflow_time>0)||(!latest.position_pending&&latest.reading_time>0);
+            latest.dirty=latest.position_pending||latest.time_pending||(latest.reading_time>0);
         }
         baseline(&latest,&sent);latest.last_report_ms=now_ms;latest.retry_after=0;latest.retry_count=0;
         err=save(id,&latest);if(err==ESP_OK)*out=latest;

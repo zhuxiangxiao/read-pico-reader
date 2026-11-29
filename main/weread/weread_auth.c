@@ -210,14 +210,28 @@ static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
 }
 
 static void load_or_generate_device_id(void) {
+    char dev_path[512], prev_path[528];
+    bool have_paths = snprintf(dev_path, sizeof(dev_path), "%s/device_id", s_storage_root) < (int)sizeof(dev_path) &&
+                      snprintf(prev_path, sizeof(prev_path), "%s.previous", dev_path) < (int)sizeof(prev_path);
     bool legacy_ok = read_id_leaf("device_id.legacy", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
-    if (!legacy_ok && read_id_leaf("device_id", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id)) {
-        if (!write_id_leaf("device_id.legacy", s_legacy_device_id)) {
-            generate_device_id(s_device_id, sizeof(s_device_id));
+    bool boox_ok = read_id_leaf("device_id", s_device_id, sizeof(s_device_id), valid_boox_device_id);
+    if (!legacy_ok && have_paths) {
+        bool found_legacy = read_id_leaf_exact(dev_path, s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
+        if (!found_legacy && !boox_ok) {
+            // Recover interrupted legacy migration only when no valid BOOX device_id exists on disk.
+            found_legacy = read_id_leaf_exact(prev_path, s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
+        }
+        if (found_legacy && !write_id_leaf("device_id.legacy", s_legacy_device_id)) {
+            if (!boox_ok) {
+                generate_device_id(s_device_id, sizeof(s_device_id));
+            }
             return;
         }
     }
-    load_or_generate_id("device_id", s_device_id, sizeof(s_device_id), valid_boox_device_id, generate_device_id);
+    if (!boox_ok) {
+        generate_device_id(s_device_id, sizeof(s_device_id));
+        (void)write_id_leaf("device_id", s_device_id);
+    }
 }
 
 static void load_or_generate_install_id(void) {
@@ -276,10 +290,14 @@ const char *weread_auth_get_legacy_device_id(void) {
 
 void weread_auth_clear_legacy_device_id(void) { WR_GUARD;
     s_legacy_device_id[0] = '\0';
-    char path[512], prev[528];
+    char path[512], prev[528], stale[64];
     if (snprintf(path, sizeof(path), "%s/device_id.legacy", s_storage_root) < (int)sizeof(path)) {
         (void)unlink(path);
         if (snprintf(prev, sizeof(prev), "%s.previous", path) < (int)sizeof(prev)) (void)unlink(prev);
+    }
+    if (snprintf(prev, sizeof(prev), "%s/device_id.previous", s_storage_root) < (int)sizeof(prev) &&
+        read_id_leaf_exact(prev, stale, sizeof(stale), valid_legacy_device_id)) {
+        (void)unlink(prev);
     }
 }
 

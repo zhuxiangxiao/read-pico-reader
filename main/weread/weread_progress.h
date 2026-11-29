@@ -12,7 +12,7 @@ typedef struct {
     unsigned pending_pages;
     bool dirty, position_pending, time_pending;
     /// 云端基线及事务代次不属于协议上报字段。/ Cloud baseline and transaction revision are local-only.
-    uint32_t revision, base_uid, base_index, base_offset, base_version, time_end_at;
+    uint32_t revision, base_uid, base_index, base_offset, base_version, time_end_at, overflow_time;
     uint64_t retry_after;
     unsigned retry_count;
     bool base_known, sync_conflict;

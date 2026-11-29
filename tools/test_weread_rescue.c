@@ -71,9 +71,25 @@ int main(int argc,char **argv){
         current_card[0]=2;assert(weread_progress_load(id,&p)==ESP_OK&&p.chapter_offset==20);
         current_card[0]=1;assert(weread_progress_load(id,&p)==ESP_OK&&p.chapter_offset==42);
         block_tf(false);
+        // Simulate atomic-write backup device_id.previous holding old UUID beside valid BOOX primary device_id
+        char dev_prev[1220];
+        snprintf(dev_prev,sizeof(dev_prev),"%s.previous",dev_path);
+        df=fopen(dev_prev,"wb");assert(df&&fputs(old_uuid,df)>=0&&!fclose(df));
         assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&!p.dirty&&p.chapter_offset==42);
-        assert(access(leg_path,F_OK)!=0&&internal_erases==1);
-        puts("PASS legacy UUID device_id migrates to BOOX ID cleanly even across truncated BOOX write and retires device_id.legacy");
+        assert(access(leg_path,F_OK)!=0&&access(dev_prev,F_OK)!=0&&internal_erases==1);
+        char boox_id[64];
+        snprintf(boox_id,sizeof(boox_id),"%s",weread_auth_get_device_id());
+        // Re-init must NOT resurrect device_id.legacy; valid BOOX fallback in device_id.previous stays preserved
+        df=fopen(dev_prev,"wb");assert(df&&fputs(boox_id,df)>=0&&!fclose(df));
+        assert(weread_auth_init(argv[1])==ESP_OK&&!strcmp(weread_auth_get_device_id(),boox_id)&&!weread_auth_get_legacy_device_id()[0]);
+        weread_auth_clear_legacy_device_id();
+        assert(access(dev_prev,F_OK)==0);
+        // Even if device_id.legacy is unwritable while valid BOOX device_id exists, keep the valid BOOX primary ID
+        assert(!mkdir(leg_path,0700));
+        FILE *prev_f=fopen(dev_prev,"wb");assert(prev_f&&fputs(old_uuid,prev_f)>=0&&!fclose(prev_f));
+        assert(weread_auth_init(argv[1])==ESP_OK&&!strcmp(weread_auth_get_device_id(),boox_id));
+        rmdir(leg_path);unlink(dev_prev);
+        puts("PASS legacy UUID device_id migrates cleanly, retires UUID .previous, preserves BOOX primary/fallback, and cleans device_id.legacy");
         return 0;
     }
     login(argv[1],"123","access-fixture");weread_client_set_transport(transport,NULL);

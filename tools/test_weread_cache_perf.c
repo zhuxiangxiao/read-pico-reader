@@ -842,7 +842,7 @@ static void test_legacy_previous_and_sample_fallback(void) {
     for (unsigned i = 0; i < 10; ++i) {
         uint32_t uid = 101u + i;
         char dir_rel[64], body_txt[64], mpath[512], ppath[544];
-        snprintf(dir_rel, sizeof(dir_rel), "chapters/v100-c%u-g1", (unsigned)uid);
+        snprintf(dir_rel, sizeof(dir_rel), i == 5 ? "chapters/v100-c%u" : "chapters/v100-c%u-g1", (unsigned)uid);
         snprintf(body_txt, sizeof(body_txt), "Prev-%u", (unsigned)uid);
         assert(write_minimal_cached_chapter("perf_prev", dir_rel, body_txt) == ESP_OK);
         assert(weread_chapter_legacy_manifest_path("perf_prev", uid, mpath, sizeof(mpath)) == ESP_OK);
@@ -860,6 +860,7 @@ static void test_legacy_previous_and_sample_fallback(void) {
         }
     }
     assert(weread_chapter_cached("perf_prev", 101));
+    assert(weread_chapter_cached("perf_prev", 106));
     assert(!weread_chapter_cached("perf_prev", 104));
 
     weread_runtime_init();
@@ -868,10 +869,11 @@ static void test_legacy_previous_and_sample_fallback(void) {
     drain_worker();
     unsigned cached = 0, total = 0;
     weread_reader_cached_progress(&cached, &total);
-    // Chapters 0,1,2,4,5,6,7,8,9 are cached (9/10); backup-only damaged ch 3 (uid 104) is rejected even though first/mid/last passed!
+    // Chapters 0..2,4..9 (including older non-gN ch 5 / uid 106) are cached (9/10); backup-only damaged ch 3 (uid 104) is rejected!
     assert(cached == 9 && total == 10);
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(weread_reader_chapter_cached("weread://perf_prev", 5));
     assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
     weread_reader_end(4100);
     book_weread_close();
@@ -911,6 +913,7 @@ static void test_legacy_previous_and_sample_fallback(void) {
     assert(cached == 9 && total == 10);
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(weread_reader_chapter_cached("weread://perf_prev", 5));
     assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
     bf = fopen(bin_path, "rb");
     assert(bf);
