@@ -1115,12 +1115,12 @@ static esp_err_t request_captured(const char *url, const char *method,
         // 网络只使用拥有的凭据；本地读取和保存不等待后台HTTP。/ Transport owns its credentials so local reads/saves do not wait for background HTTP.
         err = weread_client_dispatch_raw(url, method, snapshot->headers, body, &response, &bytes, &status, true);
         int session_code = err == ESP_OK ? classify_session_code(response, bytes) : 0;
+        bool revoked = is_revocation_code(session_code);
         bool fg_bound = !s_background && expected != NULL;
         bool renew_timeout = allow_timeout_renew && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT;
-        bool renew_fg_auth = fg_bound && (session_code == WEREAD_AUTH_ERRCODE_EXPIRED ||
+        bool renew_fg_auth = fg_bound && (revoked ||
             (allow_timeout_renew && status == 401));
-        bool renew_bg_401 = expected != NULL && allow_timeout_renew && status == 401 &&
-            session_code != WEREAD_AUTH_ERRCODE_EXPIRED;
+        bool renew_bg_401 = expected != NULL && allow_timeout_renew && status == 401 && !revoked;
         if (err == ESP_OK && !weread_client_cancelled() && !is_auth_endpoint &&
             (renew_timeout || renew_fg_auth || renew_bg_401)) {
             {
@@ -1130,8 +1130,7 @@ static esp_err_t request_captured(const char *url, const char *method,
             if (!attempt) {
                 esp_err_t renew_err = weread_auth_renew_session(NULL);
                 if (renew_err != ESP_OK) {
-                    if (fg_bound && session_code == WEREAD_AUTH_ERRCODE_EXPIRED &&
-                        renew_err == ESP_ERR_INVALID_STATE) {
+                    if (fg_bound && revoked && renew_err == ESP_ERR_INVALID_STATE) {
                         {
                             WR_GUARD;
                             (void)weread_auth_mark_expired();
@@ -1156,7 +1155,7 @@ static esp_err_t request_captured(const char *url, const char *method,
                 continue;
             }
             if (fg_bound) {
-                if (session_code == WEREAD_AUTH_ERRCODE_EXPIRED) {
+                if (revoked) {
                     {
                         WR_GUARD;
                         (void)weread_auth_mark_expired();
@@ -1439,7 +1438,7 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
         }
         if (s_background && code != WEREAD_AUTH_ERRCODE_TIMEOUT) return ESP_ERR_INVALID_RESPONSE;
         if (attempt || (cancel && cancel(ctx))) {
-            if (attempt && code == -2013 && !s_background) {
+            if (attempt && revoked && !s_background) {
                 { WR_GUARD; (void)weread_auth_mark_expired(); }
 #if defined(ESP_PLATFORM)
                 http_pool_close();
@@ -1449,7 +1448,7 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
         }
         err = weread_auth_renew_session(NULL);
         if (err != ESP_OK) {
-            if (code == WEREAD_AUTH_ERRCODE_EXPIRED && !s_background && err == ESP_ERR_INVALID_STATE) {
+            if (revoked && !s_background && err == ESP_ERR_INVALID_STATE) {
                 { WR_GUARD; (void)weread_auth_mark_expired(); }
 #if defined(ESP_PLATFORM)
                 http_pool_close();

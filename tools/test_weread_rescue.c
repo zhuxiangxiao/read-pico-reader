@@ -3,6 +3,7 @@
 #include "test_weread_outbox.c"
 #undef main
 #include "test_weread_rescue_backend.h"
+#include <zlib.h>
 static esp_err_t primary_error;
 static unsigned primary_fault;
 static unsigned switch_media_stage;
@@ -193,6 +194,54 @@ int main(int argc,char **argv){
         erase_fail=true;block_tf(false);assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_FAIL&&!reads&&!writes);
         assert(rescue_move(40,&p,&noted,&rescued)==ESP_OK&&rescued&&pending().chapter_offset==40);
         erase_fail=false;assert(weread_progress_outbox_report(id,90000,1700000300,&p)==ESP_OK&&!p.dirty&&p.chapter_offset==40);return 0;
+    }else if(!strcmp(mode,"v0-upgrade")){
+        block_tf(false);
+        typedef struct {
+            uint32_t chapter_uid,chapter_index,chapter_offset,progress,reading_time,book_version;
+            uint64_t updated_at,last_report_ms;
+            unsigned pending_pages;
+            bool dirty,position_pending;
+            uint32_t revision,base_uid,base_index,base_offset,base_version;
+            uint64_t retry_after;
+            unsigned retry_count;
+            bool base_known,sync_conflict;
+            char summary[256];
+        } test_v0_progress_t;
+        typedef struct {
+            uint32_t magic,size,crc;
+            uint8_t media[WEREAD_MEDIA_ID_BYTES];
+            char root[256],vid[32],device[64],id[WEREAD_BOOK_ID_CAP];
+            test_v0_progress_t expected,desired;
+        } test_v0_record_t;
+        test_v0_record_t v0={0};
+        v0.magic=0x57525231u;v0.size=sizeof(v0);
+        memcpy(v0.media,current_card,sizeof(v0.media));
+        snprintf(v0.root,sizeof(v0.root),"%s",argv[1]);
+        snprintf(v0.vid,sizeof(v0.vid),"123");
+        snprintf(v0.device,sizeof(v0.device),"%s",weread_auth_get_device_id());
+        snprintf(v0.id,sizeof(v0.id),"%s",id);
+        #define COPY_TO_V0(dst,src) do { \
+            (dst).chapter_uid=(src).chapter_uid; (dst).chapter_index=(src).chapter_index; \
+            (dst).chapter_offset=(src).chapter_offset; (dst).progress=(src).progress; \
+            (dst).reading_time=(src).reading_time; (dst).book_version=(src).book_version; \
+            (dst).updated_at=(src).updated_at; (dst).last_report_ms=(src).last_report_ms; \
+            (dst).pending_pages=(src).pending_pages; (dst).dirty=(src).dirty; \
+            (dst).position_pending=(src).position_pending; (dst).revision=(src).revision; \
+            (dst).base_uid=(src).base_uid; (dst).base_index=(src).base_index; \
+            (dst).base_offset=(src).base_offset; (dst).base_version=(src).base_version; \
+            (dst).retry_after=(src).retry_after; (dst).retry_count=(src).retry_count; \
+            (dst).base_known=(src).base_known; (dst).sync_conflict=(src).sync_conflict; \
+            memcpy((dst).summary,(src).summary,sizeof((dst).summary)); \
+        } while (0)
+        COPY_TO_V0(v0.expected,before);
+        COPY_TO_V0(v0.desired,p);
+        #undef COPY_TO_V0
+        v0.crc=(uint32_t)crc32(0,(const Bytef*)&v0+offsetof(test_v0_record_t,media),sizeof(v0)-offsetof(test_v0_record_t,media));
+        assert(write_slot(0,&v0,sizeof(v0),NULL)==ESP_OK);internal_writes=0;
+        assert(weread_progress_load(id,&p)==ESP_OK&&p.chapter_offset==30&&p.reading_time==7&&!p.time_pending);
+        assert(weread_progress_load("other_book",&p)==ESP_ERR_NOT_FOUND);
+        assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&!p.dirty&&p.chapter_offset==30&&writes==1&&internal_erases==1);
+        puts("PASS v0 pre-upgrade rescue NVS record restores without invalid size");return 0;
     }else if(!strcmp(mode,"crc")){
         char path[1200];snprintf(path,sizeof(path),"%s/s0",rescue_root);FILE *file=fopen(path,"r+b");assert(file);
         assert(!fseek(file,-1,SEEK_END));int byte=fgetc(file);assert(byte!=EOF&&!fseek(file,-1,SEEK_END));assert(fputc(byte^1,file)!=EOF&&!fclose(file));

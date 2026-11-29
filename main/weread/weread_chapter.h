@@ -21,8 +21,6 @@ void weread_chapter_set_legacy_flat_absent(const char *book_id, bool absent);
 esp_err_t weread_chapter_download(const char *book_id, uint32_t uid);
 /// 调度用的账号/版本/正文/映射头一致性检查；实际打开仍深校验映射。/ Scheduling check for owner/version/body/map-header consistency; opening still validates every map point.
 bool weread_chapter_cached(const char *book_id,uint32_t uid);
-/// 无锁只读检查分桶 manifest 是否归属当前账号/版本并返回 root 相对目录。/ Lock-free read-only check for bucketed manifest owner/version and root leaf.
-bool weread_chapter_manifest_root_matches(const char *book_id, uint32_t uid, char *root_leaf, size_t cap);
 /// 单遍扫描目录内已缓存章节，填充调用方 UID 位图并统计数量。/ Scan cached chapters in one directory pass and populate caller UID bitset.
 esp_err_t weread_chapter_scan_cached_uids(const char *book_id, const uint32_t *uids, size_t count,
     uint8_t *bits, uint32_t *cached_count, weread_cancel_fn cancel, void *cancel_ctx);

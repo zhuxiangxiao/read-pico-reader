@@ -15,7 +15,7 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static bool entered, released;
 static atomic_bool cancelled;
 static int response_status, result;
-static int mode10_http_status;
+static int mode10_http_status, mode10_errcode = -2013;
 static bool mode10_weblogin_ok, mode10_replay_ok;
 static char *response;
 static size_t response_bytes;
@@ -43,7 +43,9 @@ static esp_err_t transport(const char *url, const char *method, const char *head
                 *out = strdup("{\"vid\":\"123\",\"accessToken\":\"fixture-renewed-token\",\"refreshToken\":\"fixture-renewed-refresh\"}");
             } else {
                 *http_status = 401;
-                *out = strdup("{\"errcode\":-2013}");
+                char buf[64];
+                snprintf(buf, sizeof(buf), "{\"errcode\":%d}", mode10_errcode);
+                *out = strdup(buf);
             }
             assert(*out); *bytes = strlen(*out); return ESP_OK;
         }
@@ -53,7 +55,9 @@ static esp_err_t transport(const char *url, const char *method, const char *head
             *out = strdup("{\"succ\":1}");
         } else {
             *http_status = mode10_http_status;
-            *out = strdup("{\"errcode\":-2013}");
+            char buf[64];
+            snprintf(buf, sizeof(buf), "{\"errcode\":%d}", mode10_errcode);
+            *out = strdup(buf);
         }
         assert(*out); *bytes = strlen(*out); return ESP_OK;
     }
@@ -166,7 +170,34 @@ int main(int argc, char **argv) {
             "Content-Type: application/json\r\n", "{}", &response, &response_bytes, &status, &bound);
         assert(result == ESP_FAIL && status == 0 && !response && !response_bytes &&
                requests == 3 && !weread_auth_is_authenticated() && weread_auth_is_expired());
-        puts("mode10: foreground vs background -2013/401 bound-renew and expiry handling passed");
+        // 10f: Bound foreground -2011 and -2041 revocations also renew/mark expired identically to -2013.
+        const int revocations[] = {-2011, -2041};
+        for (size_t i = 0; i < 2; ++i) {
+            mode10_errcode = revocations[i];
+            assert(weread_auth_save_session(&original) == ESP_OK && weread_auth_load_session(&current) == ESP_OK);
+            weread_client_set_background(true);
+            assert(weread_client_identity_get(&bound));
+            mode10_http_status = 200; requests = 0;
+            result = weread_client_request_bound_renew("https://i.weread.qq.com/book/read", "POST",
+                "Content-Type: application/json\r\n", "{}", &response, &response_bytes, &status, &bound);
+            assert(result == ESP_OK && status == 200 && requests == 1 && weread_auth_is_authenticated() && !weread_auth_is_expired());
+            free(response); response = NULL;
+            weread_client_set_background(false);
+            mode10_http_status = 200; mode10_weblogin_ok = true; mode10_replay_ok = true; requests = 0;
+            result = weread_client_request_bound_renew("https://i.weread.qq.com/book/read", "POST",
+                "Content-Type: application/json\r\n", "{}", &response, &response_bytes, &status, &bound);
+            assert(result == ESP_OK && status == 200 && requests == 3 && !strcmp(bound.token, "fixture-renewed-token"));
+            free(response); response = NULL;
+            assert(weread_auth_save_session(&original) == ESP_OK && weread_auth_load_session(&current) == ESP_OK);
+            mode10_http_status = 200; mode10_weblogin_ok = false; mode10_replay_ok = false; requests = 0;
+            assert(weread_client_identity_get(&bound));
+            result = weread_client_request_bound_renew("https://i.weread.qq.com/book/read", "POST",
+                "Content-Type: application/json\r\n", "{}", &response, &response_bytes, &status, &bound);
+            assert(result == ESP_ERR_INVALID_STATE && status == 0 && !response && !response_bytes &&
+                   requests == 2 && !weread_auth_is_authenticated() && weread_auth_is_expired());
+        }
+        mode10_errcode = -2013;
+        puts("mode10: foreground vs background -2011/-2013/-2041/401 bound-renew and expiry handling passed");
         return 0;
     }
     if (mode == 9) {

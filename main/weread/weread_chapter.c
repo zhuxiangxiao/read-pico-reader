@@ -807,49 +807,64 @@ typedef struct {
     size_t count, cap;
 } file_scan_t;
 
-static void scan_dir_files(const char *root, const char *rel_prefix, unsigned depth, file_scan_t *out) {
-    if (depth > 4u || out->count >= out->cap) return;
+static esp_err_t scan_dir_files(const char *root, const char *rel_prefix, unsigned depth, file_scan_t *out) {
+    if (depth > 4u || out->count >= out->cap) return ESP_ERR_INVALID_SIZE;
     char *dir_path = wr_alloc(1024);
-    if (!dir_path) return;
+    if (!dir_path) return ESP_ERR_NO_MEM;
     if (rel_prefix[0] ? join(root, rel_prefix, dir_path, 1024) != ESP_OK : !wr_copy(dir_path, 1024, root)) {
-        free(dir_path); return;
+        free(dir_path);
+        return ESP_ERR_INVALID_SIZE;
     }
     DIR *d = opendir(dir_path);
     free(dir_path);
-    if (!d) return;
+    if (!d) return ESP_FAIL;
+    esp_err_t err = ESP_OK;
     struct dirent *ent;
-    while ((ent = readdir(d)) && out->count < out->cap) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) {
+            if (errno) err = ESP_FAIL;
+            break;
+        }
         if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
         if (!rel_prefix[0] && (!strcmp(ent->d_name, "_wr") || !strcmp(ent->d_name, "wrepub") ||
             !strcmp(ent->d_name, "info.txt") || !strcmp(ent->d_name, "body.html") ||
             !strcmp(ent->d_name, "position.map") || !strcmp(ent->d_name, "archive.part") ||
             !strcmp(ent->d_name, "chapter_res.tar"))) continue;
+        if (out->count >= out->cap) { err = ESP_ERR_INVALID_SIZE; break; }
         char *rel = wr_alloc(512);
         char *full = wr_alloc(1024);
-        if (!rel || !full) { free(rel); free(full); break; }
+        if (!rel || !full) { free(rel); free(full); err = ESP_ERR_NO_MEM; break; }
         int rn = rel_prefix[0]
             ? snprintf(rel, 512, "%s/%s", rel_prefix, ent->d_name)
             : snprintf(rel, 512, "%s", ent->d_name);
-        if (rn > 0 && rn < 512 && join(root, rel, full, 1024) == ESP_OK) {
-            struct stat st;
-            if (!lstat(full, &st)) {
-                if (S_ISDIR(st.st_mode)) {
-                    scan_dir_files(root, rel, depth + 1u, out);
-                    free(rel);
-                } else if (S_ISREG(st.st_mode)) {
-                    out->items[out->count++] = rel;
-                } else {
-                    free(rel);
-                }
-            } else {
-                free(rel);
-            }
+        if (rn <= 0 || rn >= 512 || join(root, rel, full, 1024) != ESP_OK) {
+            free(rel);
+            free(full);
+            err = ESP_ERR_INVALID_SIZE;
+            break;
+        }
+        struct stat st;
+        if (lstat(full, &st) != 0) {
+            free(rel);
+            free(full);
+            err = ESP_FAIL;
+            break;
+        }
+        free(full);
+        if (S_ISDIR(st.st_mode)) {
+            err = scan_dir_files(root, rel, depth + 1u, out);
+            free(rel);
+            if (err != ESP_OK) break;
+        } else if (S_ISREG(st.st_mode)) {
+            out->items[out->count++] = rel;
         } else {
             free(rel);
         }
-        free(full);
     }
     closedir(d);
+    return err;
 }
 
 typedef struct {
@@ -902,7 +917,15 @@ static cJSON *synthesize_fallback_files(const staged_entries_t *staged, const ch
             scan.items[scan.count++] = copy;
         }
     }
-    if (root_created) scan_dir_files(root, "", 0, &scan);
+    if (root_created) {
+        esp_err_t serr = scan_dir_files(root, "", 0, &scan);
+        if (serr != ESP_OK) {
+            for (size_t i = 0; i < scan.count; ++i) free(scan.items[i]);
+            free(buf);
+            *err_out = serr;
+            return NULL;
+        }
+    }
 
     cJSON *files = cJSON_CreateArray();
     if (!files) {
@@ -1387,22 +1410,6 @@ esp_err_t weread_chapter_storage_info(uint64_t *free_bytes, uint64_t *total_byte
     if(total_bytes)*total_bytes=total;
     return ESP_OK;
 #endif
-}
-bool weread_chapter_manifest_root_matches(const char *id, uint32_t uid, char *root_leaf, size_t cap) { WR_MEMORY_SCOPE;
-    if (root_leaf && cap) root_leaf[0] = 0;
-    if (!wr_valid_id(id) || !uid) return false;
-    char vid[WEREAD_VID_MAX_LEN];
-    char storage_root[256];
-    uint32_t ver = 0;
-    bool legacy_absent = false;
-    snapshot_chapter_env(id, vid, &ver, storage_root, &legacy_absent);
-    if (!vid[0] || !storage_root[0]) return false;
-    cJSON *m = NULL;
-    if (manifest_core(id, uid, false, false, vid, ver, storage_root, legacy_absent, &m) != ESP_OK) return false;
-    const char *root = wr_string(m, "root");
-    bool ok = root && *root && (!root_leaf || !cap || wr_copy(root_leaf, cap, root));
-    cJSON_Delete(m);
-    return ok;
 }
 esp_err_t weread_chapter_prefetch_space(uint64_t *available){
     if(available)*available=0;

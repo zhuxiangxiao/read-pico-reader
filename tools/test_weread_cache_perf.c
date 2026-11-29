@@ -544,6 +544,21 @@ static void test_cached_bitmap_and_resumable_scan(void) {
     weread_reader_end(sim + 700);
     book_weread_close();
 
+    // Verify WR_JOB_CACHE_BOOK unlinks stale S/CACHED.BIN when downloading remaining chapters
+    assert(file_exists(bin_path));
+    assert(weread_shelf_sync(true) == ESP_OK);
+    assert(weread_runtime_start(WR_JOB_CACHE_BOOK, "perf_bit", "shelf_cache"));
+    drain_worker();
+    assert(!file_exists(bin_path));
+    open_and_begin("weread://perf_bit", sim + 800);
+    assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_bit", "scan"));
+    drain_worker();
+    weread_reader_cached_progress(&cached, &total);
+    assert(cached == 6 && total == 6);
+    assert(file_exists(bin_path));
+    weread_reader_end(sim + 900);
+    book_weread_close();
+
     // Part B: Resumable scan Phase 1 (flat migrate) + scan_fg_active interrupt without error penalty
     s_scenario = SCENARIO_RESUME_SCAN;
     assert(weread_toc_sync("perf_scan") == ESP_OK);
@@ -757,8 +772,9 @@ static void test_mixed_40_scan_and_legacy_progress(void) {
         assert(write_manifest_json(mpath, uid, 100, dir_rel) == ESP_OK);
     }
     // Seed a legacy <bookId>/progress.json record belonging to current vid "123"
-    char leg_prog[512], new_prog[512], arch_123[512];
+    char leg_prog[512], leg_arch[512], new_prog[512], arch_123[512];
     assert(wr_cache_path("perf_mix", "progress.json", leg_prog, sizeof(leg_prog)) == ESP_OK);
+    assert(wr_cache_path("perf_mix", "progress.json.123", leg_arch, sizeof(leg_arch)) == ESP_OK);
     assert(wr_cache_path("perf_mix", "P/progress.json", new_prog, sizeof(new_prog)) == ESP_OK);
     assert(wr_cache_path("perf_mix", "P/progress.json.123", arch_123, sizeof(arch_123)) == ESP_OK);
     cJSON *lp = cJSON_CreateObject(), *sync = cJSON_CreateObject();
@@ -787,10 +803,14 @@ static void test_mixed_40_scan_and_legacy_progress(void) {
     cJSON_AddNumberToObject(sync, "attempts", 0);
     cJSON_AddItemToObject(lp, "sync", sync);
     assert(wr_write_json(leg_prog, lp) == ESP_OK);
+    // Also place an older legacy archive progress.json.123; active legacy progress.json must take priority over it!
+    cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(lp, "chapterOffset"), 1);
+    assert(wr_write_json(leg_arch, lp) == ESP_OK);
     cJSON_Delete(lp);
 
     weread_progress_t loaded = {0};
     assert(weread_progress_load("perf_mix", &loaded) == ESP_OK && loaded.chapter_uid == 101 && loaded.chapter_offset == 4);
+    assert(!unlink(leg_arch));
     // Saving migrates to P/progress.json
     weread_progress_t delta = { .chapter_uid = 102, .chapter_index = 2, .chapter_offset = 8, .progress = 20, .reading_time = 3, .pending_pages = 1 };
     strcpy(delta.summary, "MovedMix");
@@ -857,15 +877,17 @@ static void test_legacy_previous_and_sample_fallback(void) {
             snprintf(ppath, sizeof(ppath), "%s.previous", mpath);
             assert(!rename(mpath, ppath));
         }
-        if (i == 3) {
-            // Unsampled middle backup-only chapter with missing position.map must NOT be marked cached even when first/mid/last pass!
+        if (i == 2 || i == 3) {
+            // Both damaged primary manifest chapter (i==2, uid 103) and backup-only chapter (i==3, uid 104) with missing position.map must NOT be marked cached even when first/mid/last pass!
             char bad_map[512];
-            assert(wr_cache_path("perf_prev", "chapters/v100-c104-g1/position.map", bad_map, sizeof(bad_map)) == ESP_OK);
+            assert(wr_cache_path("perf_prev", i == 2 ? "chapters/v100-c103-g1/position.map" : "chapters/v100-c104-g1/position.map",
+                                 bad_map, sizeof(bad_map)) == ESP_OK);
             assert(!unlink(bad_map));
         }
     }
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_chapter_cached("perf_prev", 106));
+    assert(!weread_chapter_cached("perf_prev", 103));
     assert(!weread_chapter_cached("perf_prev", 104));
 
     weread_runtime_init();
@@ -874,10 +896,11 @@ static void test_legacy_previous_and_sample_fallback(void) {
     drain_worker();
     unsigned cached = 0, total = 0;
     weread_reader_cached_progress(&cached, &total);
-    // Chapters 0..2,4..9 (including older non-gN ch 5 / uid 106) are cached (9/10); backup-only damaged ch 3 (uid 104) is rejected!
-    assert(cached == 9 && total == 10);
+    // Chapters 0..1,4..9 (including older non-gN ch 5 / uid 106) are cached (8/10); damaged primary ch 2 (uid 103) and backup-only ch 3 (uid 104) are rejected!
+    assert(cached == 8 && total == 10);
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(!weread_reader_chapter_cached("weread://perf_prev", 2));
     assert(weread_reader_chapter_cached("weread://perf_prev", 5));
     assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
     weread_reader_end(4100);
@@ -915,9 +938,10 @@ static void test_legacy_previous_and_sample_fallback(void) {
     assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_prev", "scan"));
     drain_worker();
     weread_reader_cached_progress(&cached, &total);
-    assert(cached == 9 && total == 10);
+    assert(cached == 8 && total == 10);
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(!weread_reader_chapter_cached("weread://perf_prev", 2));
     assert(weread_reader_chapter_cached("weread://perf_prev", 5));
     assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
     bf = fopen(bin_path, "rb");

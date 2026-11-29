@@ -1066,6 +1066,11 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         if (now >= 1700000000) merged.checked_at = (uint64_t)now;
         if (expected && merged.book_version != expected) err = WEREAD_ERR_VERSION;
     }
+    cJSON *urls = tars ? cJSON_GetObjectItemCaseSensitive(tars, "urls") : NULL;
+    bool has_tars = urls && urls->child != NULL;
+    if (err == ESP_OK && has_tars) {
+        err = wr_write_json(tar_path, tars);
+    }
     if (err == ESP_OK) {
         const weread_auth_session_t *session = weread_auth_get_current_session();
         if (!session) err = ESP_ERR_NO_MEM;
@@ -1076,9 +1081,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     }
     if (err == ESP_OK) {
         tar_cache_clear();
-        cJSON *urls = tars ? cJSON_GetObjectItemCaseSensitive(tars, "urls") : NULL;
-        if (urls && urls->child) (void)wr_write_json(tar_path, tars);
-        else if (clear || tars) {
+        if (!has_tars && (clear || tars)) {
             unlink(tar_path);
             char tar_prev[528];
             if (snprintf(tar_prev, sizeof(tar_prev), "%s.previous", tar_path) < (int)sizeof(tar_prev)) unlink(tar_prev);

@@ -73,11 +73,29 @@ static uint32_t next_revision(uint32_t revision) { return revision==UINT32_MAX?1
 
 // 仅写卡故障时写内部flash；两个槽绝不淘汰另一份未恢复的位置。/ Internal flash is written only after TF failures; neither slot evicts an unrelated position.
 typedef struct {
+    uint32_t chapter_uid, chapter_index, chapter_offset, progress, reading_time, book_version;
+    uint64_t updated_at, last_report_ms;
+    unsigned pending_pages;
+    bool dirty, position_pending;
+    uint32_t revision, base_uid, base_index, base_offset, base_version;
+    uint64_t retry_after;
+    unsigned retry_count;
+    bool base_known, sync_conflict;
+    char summary[256];
+} rescue_progress_v0_t;
+typedef struct {
+    uint32_t magic,size,crc;
+    uint8_t media[WEREAD_MEDIA_ID_BYTES];
+    char root[256],vid[32],device[64],id[WEREAD_BOOK_ID_CAP];
+    rescue_progress_v0_t expected,desired;
+} rescue_record_v0_t;
+typedef struct {
     uint32_t magic,size,crc;
     uint8_t media[WEREAD_MEDIA_ID_BYTES];
     char root[256],vid[32],device[64],id[WEREAD_BOOK_ID_CAP];
     weread_progress_t expected,desired;
 } rescue_record_t;
+_Static_assert(sizeof(rescue_record_v0_t)<sizeof(rescue_record_t),"v0 rescue record smaller than v1");
 _Static_assert(sizeof(rescue_record_t)<=1280,"bounded rescue record");
 static bool s_rescue_choice;
 static bool s_rescue_empty_known;
@@ -121,12 +139,70 @@ static esp_err_t rescue_io(unsigned slot,void *data,unsigned operation){
     return s_rescue_backend.erase?s_rescue_backend.erase(slot,s_rescue_backend.ctx):ESP_ERR_NOT_SUPPORTED;
 #endif
 }
+static esp_err_t rescue_read_blob(unsigned slot,void *data,size_t *read_bytes){
+#if defined(ESP_PLATFORM)
+    nvs_handle_t handle;esp_err_t err=nvs_open("wr_rescue",NVS_READONLY,&handle);
+    if(err!=ESP_OK)return err==ESP_ERR_NVS_NOT_FOUND?ESP_ERR_NOT_FOUND:err;
+    const char *key=slot?"s1":"s0";size_t bytes=sizeof(rescue_record_t);
+    err=nvs_get_blob(handle,key,data,&bytes);
+    nvs_close(handle);
+    if(err==ESP_ERR_NVS_NOT_FOUND)return ESP_ERR_NOT_FOUND;
+    if(err==ESP_ERR_NVS_INVALID_LENGTH)return ESP_ERR_INVALID_SIZE;
+    if(err==ESP_OK&&read_bytes)*read_bytes=bytes;
+    return err;
+#else
+    if(!s_rescue_backend.read)return ESP_ERR_NOT_FOUND;
+    esp_err_t err=s_rescue_backend.read(slot,data,sizeof(rescue_record_t),s_rescue_backend.ctx);
+    if(err==ESP_OK){if(read_bytes)*read_bytes=sizeof(rescue_record_t);return ESP_OK;}
+    if(err==ESP_ERR_INVALID_SIZE){
+        err=s_rescue_backend.read(slot,data,sizeof(rescue_record_v0_t),s_rescue_backend.ctx);
+        if(err==ESP_OK&&read_bytes)*read_bytes=sizeof(rescue_record_v0_t);
+    }
+    return err;
+#endif
+}
+static uint32_t rescue_v0_crc(const rescue_record_v0_t *record){
+    return (uint32_t)crc32(0,(const Bytef*)record+offsetof(rescue_record_v0_t,media),sizeof(*record)-offsetof(rescue_record_v0_t,media));
+}
+static void progress_from_v0(weread_progress_t *dst,const rescue_progress_v0_t *src){
+    memset(dst,0,sizeof(*dst));
+    dst->chapter_uid=src->chapter_uid;dst->chapter_index=src->chapter_index;
+    dst->chapter_offset=src->chapter_offset;dst->progress=src->progress;
+    dst->reading_time=src->reading_time;dst->book_version=src->book_version;
+    dst->updated_at=src->updated_at;dst->last_report_ms=src->last_report_ms;
+    dst->pending_pages=src->pending_pages;dst->dirty=src->dirty;
+    dst->position_pending=src->position_pending;dst->revision=src->revision;
+    dst->base_uid=src->base_uid;dst->base_index=src->base_index;
+    dst->base_offset=src->base_offset;dst->base_version=src->base_version;
+    dst->retry_after=src->retry_after;dst->retry_count=src->retry_count;
+    dst->base_known=src->base_known;dst->sync_conflict=src->sync_conflict;
+    memcpy(dst->summary,src->summary,sizeof(dst->summary));
+}
 static uint32_t rescue_crc(const rescue_record_t *record){
     return (uint32_t)crc32(0,(const Bytef*)record+offsetof(rescue_record_t,media),sizeof(*record)-offsetof(rescue_record_t,media));
 }
 static esp_err_t rescue_read(unsigned slot,rescue_record_t *record){
-    memset(record,0,sizeof(*record));esp_err_t err=rescue_io(slot,record,0);if(err!=ESP_OK)return err;
-    if(record->magic!=0x57525231u||record->size!=sizeof(*record)||record->crc!=rescue_crc(record))return ESP_ERR_INVALID_CRC;
+    memset(record,0,sizeof(*record));size_t bytes=0;esp_err_t err=rescue_read_blob(slot,record,&bytes);if(err!=ESP_OK)return err;
+    if(bytes==sizeof(rescue_record_v0_t)){
+        rescue_record_v0_t *v0 __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*v0));
+        if(!v0)return ESP_ERR_NO_MEM;
+        memcpy(v0,record,sizeof(*v0));
+        if(v0->magic!=0x57525231u||v0->size!=sizeof(*v0)||v0->crc!=rescue_v0_crc(v0))return ESP_ERR_INVALID_CRC;
+        memset(record,0,sizeof(*record));
+        record->magic=v0->magic;record->size=sizeof(*record);
+        memcpy(record->media,v0->media,sizeof(record->media));
+        memcpy(record->root,v0->root,sizeof(record->root));
+        memcpy(record->vid,v0->vid,sizeof(record->vid));
+        memcpy(record->device,v0->device,sizeof(record->device));
+        memcpy(record->id,v0->id,sizeof(record->id));
+        progress_from_v0(&record->expected,&v0->expected);
+        progress_from_v0(&record->desired,&v0->desired);
+        record->crc=rescue_crc(record);
+    }else if(bytes==sizeof(*record)){
+        if(record->magic!=0x57525231u||record->size!=sizeof(*record)||record->crc!=rescue_crc(record))return ESP_ERR_INVALID_CRC;
+    }else{
+        return ESP_ERR_INVALID_SIZE;
+    }
     if(!memchr(record->root,0,sizeof(record->root))||!memchr(record->vid,0,sizeof(record->vid))||
        !memchr(record->device,0,sizeof(record->device))||!memchr(record->id,0,sizeof(record->id))||
        !wr_valid_id(record->id)||!wr_valid_id(record->vid)||!record->desired.chapter_uid||
@@ -435,7 +511,7 @@ static esp_err_t load_tf_location(const char *id, bool legacy, weread_progress_t
         }
         esp_err_t recovered=recover_owned(w->recovery,id,out,archive);
         if(recovered==ESP_OK||recovered==ESP_ERR_NO_MEM){if(recovered!=ESP_OK)memset(out,0,sizeof(*out));return recovered;}
-        if(archive&&!legacy&&owner_path_ex(id,weread_auth_get_current_session()->vid,true,w->recovery)==ESP_OK){
+        if(archive&&!legacy&&foreign_valid&&owner_path_ex(id,weread_auth_get_current_session()->vid,true,w->recovery)==ESP_OK){
             recovered=recover_owned(w->recovery,id,out,true);
             if(recovered==ESP_OK||recovered==ESP_ERR_NO_MEM){if(recovered!=ESP_OK)memset(out,0,sizeof(*out));return recovered;}
         }
