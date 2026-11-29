@@ -105,6 +105,10 @@ static bool book_layout_build_blocks(const char *text,size_t len,const void *blo
  (void)text;(void)len;(void)blocks;(void)count;(void)px;assert(draw_locked);++reflows;
  if(failed_reflows){--failed_reflows;return false;}layout_span=r.height;return true;
 }
+static bool reader_build_blocks_guarded(const char *text,size_t len,const void *blocks,size_t count,EpdRect r,int px){
+ return book_layout_build_blocks(text,len,blocks,count,r,px);
+}
+static bool wr_reader_turn_cached(int dir){(void)dir;return false;}
 static void release_page_images(void){}
 static void prepare_inline_image(void){}
 static void save_progress(void){++saves;}

@@ -26,6 +26,12 @@ static esp_err_t request(const char *url,const char *method,const char *headers,
         if(toc_requests==1){
             // Exercise omitted clearAll on key=0 + nested book.version + chapter tar storage
             snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":1,\"book\":{\"version\":%u},\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"one\",\"tar\":\"https://res.weread.qq.com/res/ch1.tar\"}]}]}",toc_version);
+        }else if(toc_requests==99){
+            // Incremental update removing the last external chapter.tar URL
+            snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":2,\"clearAll\":0,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":2,\"chapterIdx\":2,\"title\":\"two\"}],\"removed\":[1]}]}",toc_version);
+        }else if(toc_requests==100){
+            // Omitted clearAll with nonzero synckey and non-empty updated => full replacement
+            snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":3,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":3,\"chapterIdx\":1,\"title\":\"three\"}]}]}",toc_version);
         }else{
             snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":1,\"clearAll\":1,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"one\"}]}]}",toc_version);
         }
@@ -72,5 +78,13 @@ int main(int argc,char **argv){
     assert(weread_toc_prepare("policy_book",false,0,&toc)==ESP_OK&&toc_requests==before+1);weread_toc_free(&toc);
     remote_version=101;toc_version=100;assert(weread_shelf_set_version("policy_book",101)==ESP_OK);
     assert(weread_toc_prepare("policy_book",false,101,&toc)==WEREAD_ERR_VERSION&&!toc.chapters);
+    // Incremental removal of last tar URL clears chapter_tars.json; omitted clearAll replaces nonzero synckey TOC
+    account("789");remote_version=toc_version=100;assert(weread_shelf_sync(true)==ESP_OK);
+    toc_requests=0;assert(weread_toc_sync("policy_book")==ESP_OK&&toc_requests==1);
+    assert(weread_toc_chapter_tar("policy_book",1,tar_url,sizeof(tar_url)));
+    toc_requests=98;assert(weread_toc_sync("policy_book")==ESP_OK&&toc_requests==99);
+    assert(!weread_toc_chapter_tar("policy_book",1,tar_url,sizeof(tar_url)));
+    toc_requests=99;assert(weread_toc_sync("policy_book")==ESP_OK&&toc_requests==100);
+    assert(weread_toc_prepare("policy_book",false,100,&toc)==ESP_OK&&toc.count==1&&toc.chapters[0].uid==3);weread_toc_free(&toc);
     weread_shelf_clear();weread_auth_clear_session();puts("TOC policy: known-version longevity, daily unknown/fallback boundaries, force, identity, recovery and version refusal passed.");return 0;
 }

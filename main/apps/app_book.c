@@ -5677,16 +5677,18 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     bool wr_already_cached = false;
     bool wr_profile = book_path_is_weread(s_path);
     if (wr_profile) {
-        weread_reader_input(false);
         if(s_wr_jump.committing&&!weread_reader_cached(s_path,chapter)){
+            weread_reader_input(false);
             copy_text(s_message,sizeof(s_message),"缓存读取失败，请重试");return false;
         }
         if(s_text&&!s_wr_jump.committing&&!weread_reader_cached(s_path,chapter)){
             if(!wr_chapter_queue(ctx,chapter,offset,last_page,anchor,source_offset)){
+                weread_reader_input(false);
                 copy_text(s_message,sizeof(s_message),"内存不足，无法准备章节");
             }
             return false;
         }
+        weread_reader_input(false);
         if (s_wr_jump.committing || s_text) wr_already_cached = true;
     }
 #if defined(ESP_PLATFORM)
@@ -7239,8 +7241,10 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if (!s_text || s_clear_confirm) return APP_REDRAW_NONE;
     if(book_path_is_weread(s_path)){
         bool edge=dir>0?s_page+1>=book_layout_page_count():!s_page;
+        bool cross=edge&&!((dir>0&&s_part_more)||(dir<0&&s_part_base))&&
+            ((dir>0&&s_chapter+1<book_chapter_count())||(dir<0&&s_chapter));
         if(!edge)wr_chapter_cancel();
-        weread_reader_input(!edge&&wr_reader_text_turn(dir)&&wr_reader_turn_cached(dir));
+        if(!cross)weread_reader_input(!edge&&wr_reader_text_turn(dir)&&wr_reader_turn_cached(dir));
     }
     reader_zoom_reset();
 #if KIIKO_BOARD_METALIO47

@@ -15,7 +15,7 @@ subprocess.run(args,cwd=root,check=True)
 env=dict(os.environ,ASAN_OPTIONS='abort_on_error=1:halt_on_error=1',UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
 with tempfile.TemporaryDirectory(prefix='wr-rescue-card-') as card,tempfile.TemporaryDirectory(prefix='wr-rescue-nvs-') as nvs:
     for mode in ('produce','recover'):subprocess.run([str(build/'test'),card,nvs,mode],cwd=root,env=env,check=True,timeout=15)
-for mode in ('ordinary','missing-read','internal-fail','ack-race','legacy-rescue','coalesce','blocked-report','foreign','different-card','different-root','full','changed-primary','choice','erase-fail','crc','version','restore-oom','restore-io','restore-timeout','restore-corrupt','restore-oom-once','restore-io-once','cid-get','cid-post'):
+for mode in ('ordinary','missing-read','internal-fail','ack-race','legacy-rescue','coalesce','blocked-report','foreign','different-card','different-root','full','changed-primary','choice','erase-fail','crc','version','restore-oom','restore-io','restore-timeout','restore-corrupt','restore-oom-once','restore-io-once','cid-get','cid-post','legacy-device-id'):
     with tempfile.TemporaryDirectory(prefix='wr-rescue-card-') as card,tempfile.TemporaryDirectory(prefix='wr-rescue-nvs-') as nvs:
         print(mode,flush=True);subprocess.run([str(build/'test'),card,nvs,mode],cwd=root,env=env,check=True,timeout=15)
 print('PASS: emergency durability, cold process, bounded slots, identity/card, ACK race, primary CAS and TF/internal failures')

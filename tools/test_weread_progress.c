@@ -100,6 +100,7 @@ int main(void) {
         "{\"book\":[]}", "{\"book\":{\"chapterUid\":\"0\"}}",
         "{\"book\":{\"chapterUid\":0,\"progress\":86}}", "{\"book\":{\"chapterOffset\":1}}",
         "{\"book\":{\"chapterIdx\":1}}", "{\"book\":{\"chapterUid\":1}}",
+        "{\"book\":{\"chapterUid\":1,\"chapterIdx\":1,\"progress\":50}}",
         "{\"book\":{\"errcode\":-1}}", "{\"errcode\":-1}",
         "{\"bookId\":\"other_book\",\"book\":{}}",
     };

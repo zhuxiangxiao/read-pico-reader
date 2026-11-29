@@ -1112,7 +1112,7 @@ static size_t build_hour_buckets(uint32_t reading_time, int64_t end_ts, int64_t 
                                  eink_hour_bucket_t buckets[25], uint32_t *out_total) {
     *out_total = 0;
     if (!reading_time) return 0;
-    uint32_t dur = reading_time > 86400u ? 86400u : reading_time;
+    uint32_t dur = reading_time > WEREAD_EINK_MAX_UPLOAD_READING_TIME ? WEREAD_EINK_MAX_UPLOAD_READING_TIME : reading_time;
     int64_t end_at = (end_ts >= 1 && end_ts <= now_ts) ? end_ts : now_ts;
     int64_t at = end_at > (int64_t)dur ? (end_at - (int64_t)dur) : 1;
     uint32_t left = dur;

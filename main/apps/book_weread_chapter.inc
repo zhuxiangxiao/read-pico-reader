@@ -25,8 +25,8 @@ static bool wr_chapter_queue(app_ctx_t *ctx,size_t chapter,size_t offset,bool la
     bool adopting=weread_runtime_prefetch_active(s_path+9,target_uid);
     s_wr_jump.pending=true;s_wr_jump.chapter=chapter;s_wr_jump.offset=offset;
     s_wr_jump.last_page=last_page;s_wr_jump.source_offset=source_offset;s_wr_jump.anchor=owned;s_wr_jump.toc=SIZE_MAX;
-    if(adopting){weread_runtime_prefetch_adopt(target_uid);s_wr_jump.started=true;}
-    else{weread_runtime_prefetch_adopt(0);weread_runtime_cancel();}
+    if(adopting){weread_runtime_prefetch_adopt(target_uid);weread_reader_input(true);s_wr_jump.started=true;}
+    else{weread_runtime_prefetch_adopt(0);weread_reader_input(false);weread_runtime_cancel();}
     s_view=READING;s_reader_panel=READER_PANEL_NONE;
     s_stage_notice_at=0;s_stage_notice_kind=0;
     copy_text(s_reader_notice,sizeof(s_reader_notice),"正在准备章节…");s_reader_notice_until=INT64_MAX;

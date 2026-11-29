@@ -133,8 +133,22 @@ static esp_err_t rescue_read(unsigned slot,rescue_record_t *record){
 }
 static bool rescue_owner(const rescue_record_t *record,const uint8_t *card){
     const weread_auth_session_t *session=weread_auth_get_current_session();
+    const char *legacy=weread_auth_get_legacy_device_id();
     return session&&card&&!memcmp(record->media,card,WEREAD_MEDIA_ID_BYTES)&&
-        !strcmp(record->root,weread_auth_get_storage_root())&&!strcmp(record->vid,session->vid)&&!strcmp(record->device,session->device_id);
+        !strcmp(record->root,weread_auth_get_storage_root())&&!strcmp(record->vid,session->vid)&&
+        (!strcmp(record->device,session->device_id)||(legacy[0]&&!strcmp(record->device,legacy)));
+}
+static void rescue_retire_legacy_device(void){
+    const char *legacy=weread_auth_get_legacy_device_id();
+    if(!legacy||!legacy[0])return;
+    rescue_record_t *probe __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*probe));
+    if(!probe)return;
+    for(unsigned i=0;i<2;++i){
+        esp_err_t err=rescue_read(i,probe);
+        if(err==ESP_ERR_NOT_FOUND)continue;
+        if(err!=ESP_OK||!strcmp(probe->device,legacy))return;
+    }
+    weread_auth_clear_legacy_device_id();
 }
 static esp_err_t rescue_find(const char *id,const uint8_t *card,rescue_record_t *record,unsigned *slot){
 #if defined(ESP_PLATFORM)
@@ -150,11 +164,12 @@ static esp_err_t rescue_find(const char *id,const uint8_t *card,rescue_record_t 
         }
         if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND){any_occupied=true;failure=err;}
     }
+    if(!any_occupied&&failure==ESP_ERR_NOT_FOUND){
 #if defined(ESP_PLATFORM)
-    if(!any_occupied&&failure==ESP_ERR_NOT_FOUND)s_rescue_known_empty=true;
-#else
-    (void)any_occupied;
+        s_rescue_known_empty=true;
 #endif
+        rescue_retire_legacy_device();
+    }
     return failure;
 }
 static bool rescue_enabled(void){
@@ -196,7 +211,8 @@ static bool field(const cJSON *o, const char *key, uint32_t *out, bool required)
 static bool decode(const cJSON *o, weread_progress_t *p, bool unread) {
     memset(p, 0, sizeof(*p));
     if (!cJSON_IsObject(o) || !field(o, "chapterUid", &p->chapter_uid, !unread) ||
-        !field(o, "chapterIdx", &p->chapter_index, !unread || p->chapter_uid) || !field(o, "chapterOffset", &p->chapter_offset, false)) return false;
+        !field(o, "chapterIdx", &p->chapter_index, !unread || p->chapter_uid) ||
+        !field(o, "chapterOffset", &p->chapter_offset, !unread || p->chapter_uid)) return false;
     bool has_prog = cJSON_HasObjectItem(o, "progress");
     const char *prog_key = has_prog ? "progress" : "currentProgress";
     if (!field(o, prog_key, &p->progress, !unread || p->chapter_uid) || p->progress > 100 ||
@@ -340,11 +356,15 @@ static esp_err_t save_ex(const char *id,const weread_progress_t *p,bool rescue_a
     bool safe=err==ESP_ERR_NOT_FOUND||(err==ESP_OK&&(progress_equal(&w->current,&w->record.expected)||progress_equal(&w->current,&w->record.desired)));
     if(err==ESP_OK&&safe)w->record.expected=w->current;
     w->record.desired=*p;
+    {
+        const weread_auth_session_t *session=weread_auth_get_current_session();
+        if(session&&session->device_id[0])wr_copy(w->record.device,sizeof(w->record.device),session->device_id);
+    }
     err=rescue_write(slot,&w->record);if(err!=ESP_OK)return err;
     if(safe||s_rescue_choice){
         err=save_tf_ex(id,&w->record.desired,owner_verified);
         // 删除失败时已落卡和NVS内容相同，继续保留应急槽，下次幂等恢复。/ An erase failure retains an identical durable rescue copy for idempotent recovery.
-        if(err==ESP_OK)(void)rescue_io(slot,NULL,2);
+        if(err==ESP_OK){(void)rescue_io(slot,NULL,2);rescue_retire_legacy_device();}
     }
     return ESP_OK;
 }
@@ -426,7 +446,9 @@ static esp_err_t rescue_restore(const char *id,weread_progress_t *out){
     if(err!=ESP_OK||!progress_equal(&w->current,&w->record.desired)){
         err=save_tf(id,&w->record.desired);if(err!=ESP_OK)return err;
     }
-    return rescue_io(slot,NULL,2);
+    esp_err_t erase_err=rescue_io(slot,NULL,2);
+    if(erase_err==ESP_OK)rescue_retire_legacy_device();
+    return erase_err;
 }
 static int error_code(const cJSON *r) {
     const cJSON *v = cJSON_GetObjectItem(r, "errcode");
@@ -958,6 +980,10 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
     }
     w->next.reading_time=w->delta.reading_time>UINT32_MAX-w->next.reading_time?UINT32_MAX:w->next.reading_time+w->delta.reading_time;
     w->next.updated_at=timestamp;w->next.dirty=true;w->next.revision=next_revision(w->next.revision);w->record.desired=w->next;
+    {
+        const weread_auth_session_t *session=weread_auth_get_current_session();
+        if(session&&session->device_id[0])wr_copy(w->record.device,sizeof(w->record.device),session->device_id);
+    }
     err=rescue_write(slot,&w->record);if(err!=ESP_OK)return err;
     *sample=w->next;*noted=*rescued=true;s_outbox.next_scan=0;wr_copy(s_outbox.hint,sizeof(s_outbox.hint),id);return ESP_OK;
 }
@@ -1108,19 +1134,26 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         }
     }
     if(resolved){
-        if(time_snap.reading_time>0){
+        for (unsigned chunk = 0; chunk < 7u && time_snap.reading_time > 0; ++chunk) {
             esp_err_t terr=send_time_only(id,&time_snap,&session);
             if(terr!=ESP_OK){
                 ESP_LOGW("weread","time-only upload skipped on cloud ahead id=%s err=%d",id,(int)terr);
+                break;
             }
+            uint32_t sent_rt=time_snap.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+                ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:time_snap.reading_time;
+            time_snap.reading_time-=sent_rt;
         }
         return ESP_OK;
     }
+    bool time_only_ok=false;
     if(send_same_time){
         esp_err_t terr=send_time_only(id,&sent,&session);
         if(terr==ESP_ERR_INVALID_STATE)return outbox_failure(id,&session,&sent,terr,now,out);
         if(terr!=ESP_OK){
             ESP_LOGW("weread","time-only upload skipped on equal pos id=%s err=%d",id,(int)terr);
+        } else {
+            time_only_ok=true;
         }
     }else{
         err=send_progress(id,&sent,&session);
@@ -1130,11 +1163,15 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
         weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
         if(!latest.position_pending||latest.sync_conflict||!same_baseline(&latest,&sent))return ESP_ERR_INVALID_STATE;
+        uint32_t acked_rt=(!send_same_time||time_only_ok)&&sent.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+            ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.reading_time;
         if(latest.revision==sent.revision){
-            latest.dirty=latest.position_pending=false;latest.reading_time=latest.pending_pages=0;
+            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
+            latest.pending_pages=0;
+            latest.dirty=latest.position_pending=(latest.reading_time>0);
         }else{
             // 只核销已确认的样本；较新的位置和累计读秒继续排队。/ Acknowledge only the sent sample, retaining newer navigation and time.
-            latest.reading_time=latest.reading_time>=sent.reading_time?latest.reading_time-sent.reading_time:0;
+            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
             latest.pending_pages=latest.pending_pages>=sent.pending_pages?latest.pending_pages-sent.pending_pages:0;
         }
         baseline(&latest,&sent);latest.last_report_ms=now_ms;latest.retry_after=0;latest.retry_count=0;

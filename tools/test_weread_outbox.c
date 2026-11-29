@@ -16,6 +16,7 @@
 static const char *id="outbox_book";
 static weread_progress_t cloud={.chapter_uid=1,.chapter_index=1,.chapter_offset=10,.progress=10,.book_version=100};
 static unsigned writes,time_writes,reads,fail_write,write_count;
+static uint32_t last_sent_reading_time;
 static bool armed,network_fail,empty_ack,cancelled,cloud_incomplete;
 static bool cancel_query(void *unused){(void)unused;return cancelled;}
 static unsigned block_stage,entered;
@@ -61,6 +62,8 @@ static esp_err_t transport(const char *url,const char *method,const char *header
         assert(!cJSON_HasObjectItem(entry,"sync")&&!cJSON_HasObjectItem(entry,"dirty")&&!cJSON_HasObjectItem(entry,"positionPending"));
         cJSON *off=cJSON_GetObjectItemCaseSensitive(entry,"chapterOffset");
         bool has_off=cJSON_IsNumber(off);uint32_t offset=has_off?(uint32_t)off->valuedouble:0;
+        cJSON *rt=cJSON_GetObjectItemCaseSensitive(entry,"readingTime");
+        last_sent_reading_time=cJSON_IsNumber(rt)?(uint32_t)rt->valuedouble:0;
         if(has_off)++writes;else ++time_writes;
         cJSON_Delete(o);block(2);
         if(!empty_ack&&has_off)cloud.chapter_offset=offset;
@@ -244,6 +247,14 @@ int main(int argc,char **argv){
     }else if(!strcmp(argv[2],"legacy")){
         assert(weread_progress_load(id,&p)==ESP_OK);p.base_known=false;assert(weread_progress_checkpoint(id,&p)==ESP_OK);
         assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&writes==1&&!p.dirty&&!p.sync_conflict);
+    }else if(!strcmp(argv[2],"time-cap")){
+        weread_progress_t delta={.chapter_uid=1,.chapter_index=1,.chapter_offset=30,.progress=30,.reading_time=90000,.pending_pages=1};
+        strcpy(delta.summary,"long-read");bool noted=false;
+        assert(weread_progress_store(id,&delta,true,1700000200,&noted)==ESP_OK&&noted);
+        assert(weread_progress_outbox_report(id,90000,1700000300,&p)==ESP_OK);
+        assert(last_sent_reading_time==86400&&p.dirty&&p.position_pending&&p.reading_time==3605);
+        assert(weread_progress_outbox_report(id,90001,1700000301,&p)==ESP_OK);
+        assert(last_sent_reading_time==3605&&!p.dirty&&!p.position_pending&&p.reading_time==0);
     }else assert(false);
     weread_progress_outbox_reset();weread_shelf_clear();puts(argv[2]);return 0;
 }

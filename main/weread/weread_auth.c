@@ -29,6 +29,7 @@
 
 static char s_storage_root[256] = WEREAD_STORAGE_ROOT_DEFAULT;
 static WR_EXT_BSS char s_device_id[WEREAD_DEVICE_ID_MAX_LEN];
+static WR_EXT_BSS char s_legacy_device_id[WEREAD_DEVICE_ID_MAX_LEN];
 static WR_EXT_BSS char s_install_id[WEREAD_DEVICE_ID_MAX_LEN];
 static char s_device_name[WEREAD_DEVICE_NAME_MAX_LEN] = WEREAD_EINK_DEVICE_NAME;
 
@@ -146,41 +147,63 @@ static void generate_install_id(char *out_id, size_t cap) {
     generate_digits(out_id + 6, 26, true);
 }
 
-static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
-                                bool (*validate_fn)(const char *),
-                                void (*gen_fn)(char *, size_t)) {
+static bool valid_legacy_device_id(const char *id) {
+    if (!id || !id[0] || strlen(id) >= sizeof(s_legacy_device_id) || valid_boox_device_id(id)) return false;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
+        if (*p < 0x21u || *p > 0x7eu) return false;
+    }
+    return true;
+}
+
+static bool read_id_leaf(const char *leaf, char *dst, size_t cap, bool (*validate_fn)(const char *)) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf);
     dst[0] = '\0';
-
     FILE *f = fopen(path, "rb");
-    if (f) {
-        char buf[128] = {0};
-        if (fgets(buf, sizeof(buf), f)) {
-            char *nl = strpbrk(buf, "\r\n");
-            if (nl) *nl = '\0';
-            if (validate_fn(buf) && strlen(buf) < cap) {
-                memcpy(dst, buf, strlen(buf) + 1);
-            }
+    if (!f) return false;
+    char buf[128] = {0};
+    bool ok = false;
+    if (fgets(buf, sizeof(buf), f)) {
+        char *nl = strpbrk(buf, "\r\n");
+        if (nl) *nl = '\0';
+        if (validate_fn(buf) && strlen(buf) < cap) {
+            memcpy(dst, buf, strlen(buf) + 1);
+            ok = true;
         }
-        fclose(f);
     }
+    fclose(f);
+    return ok;
+}
 
-    if (dst[0] == '\0') {
-        gen_fn(dst, cap);
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd >= 0) {
-            ssize_t wr = write(fd, dst, strlen(dst));
-            (void)wr;
+static void write_id_leaf(const char *leaf, const char *val) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        ssize_t wr = write(fd, val, strlen(val));
+        (void)wr;
 #if !defined(ESP_PLATFORM)
-            fchmod(fd, 0600);
+        fchmod(fd, 0600);
 #endif
-            close(fd);
-        }
+        close(fd);
+    }
+}
+
+static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
+                                bool (*validate_fn)(const char *),
+                                void (*gen_fn)(char *, size_t)) {
+    if (!read_id_leaf(leaf, dst, cap, validate_fn)) {
+        gen_fn(dst, cap);
+        write_id_leaf(leaf, dst);
     }
 }
 
 static void load_or_generate_device_id(void) {
+    if (read_id_leaf("device_id", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id)) {
+        write_id_leaf("device_id.legacy", s_legacy_device_id);
+    } else {
+        (void)read_id_leaf("device_id.legacy", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
+    }
     load_or_generate_id("device_id", s_device_id, sizeof(s_device_id), valid_boox_device_id, generate_device_id);
 }
 
@@ -201,6 +224,7 @@ esp_err_t weread_auth_init(const char *storage_root) { WR_GUARD;
     }
 
     s_device_id[0] = '\0';
+    s_legacy_device_id[0] = '\0';
     s_install_id[0] = '\0';
     s_qr_last_code = 0;
     s_qr_scanned = false;
@@ -231,6 +255,18 @@ const char *weread_auth_get_device_id(void) {
         load_or_generate_device_id();
     }
     return s_device_id;
+}
+
+const char *weread_auth_get_legacy_device_id(void) {
+    return s_legacy_device_id;
+}
+
+void weread_auth_clear_legacy_device_id(void) { WR_GUARD;
+    s_legacy_device_id[0] = '\0';
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/device_id.legacy", s_storage_root) < (int)sizeof(path)) {
+        (void)unlink(path);
+    }
 }
 
 const char *weread_auth_get_install_id(void) {

@@ -47,6 +47,7 @@ static void weread_runtime_prefetch_adopt(uint32_t uid){adopted_uid=uid;}
 static bool weread_reader_poll_cloud_jump(const char *uri,size_t *ch,uint32_t *off){(void)uri;if(!cloud_jump_ready)return false;*ch=cloud_jump_ch;*off=cloud_jump_off;return true;}
 static void weread_reader_commit_cloud_jump(const char *uri,bool committed){(void)uri;cloud_jump_ready=false;if(committed)cloud_jump_committed=true;}
 static void weread_runtime_cancel(void){++cancels;}
+static void weread_reader_input(bool local){if(!local)weread_runtime_cancel();}
 static bool weread_runtime_poll(weread_result_t *r){if(busy||!done)return false;done=false;*r=ready;return true;}
 static void weread_runtime_result_free(weread_result_t *r){memset(r,0,sizeof(*r));}
 static uint32_t book_weread_uid(size_t ch){return (uint32_t)(10+ch*7);}

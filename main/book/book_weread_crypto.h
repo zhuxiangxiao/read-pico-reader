@@ -78,6 +78,7 @@ esp_err_t book_weread_unpack_zip_file(FILE *archive, const uint8_t *password, si
 esp_err_t book_weread_unpack_tar_file(FILE *archive, book_weread_archive_chunk_fn sink, void *ctx);
 
 #define WEREAD_EINK_DEFAULT_GUEST_TOKEN "5ecdcfd7f"
+#define WEREAD_EINK_MAX_UPLOAD_READING_TIME 86400u
 
 typedef struct {
     const char *vid;

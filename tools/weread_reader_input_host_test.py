@@ -15,8 +15,9 @@ unit=r'''
 enum{READING,TOC,READER_PANEL_NONE,READER_PANEL_TOOLS,WR_JOB_COVER=7,WR_JOB_NOTE=10,WR_JOB_PREFETCH=12,WR_JOB_REPORT=16,WR_JOB_CHAPTER=11,WR_JOB_CLOUD_SYNC=18};
 static int s_view=READING,s_reader_panel=READER_PANEL_NONE;
 static const char*s_text="loaded text";static bool s_clear_confirm,busy;static size_t s_page;
-static unsigned count=3,images[3],joins,cancels;static struct{unsigned job;}s_work;
+static unsigned count=3,images[3],joins,cancels;static struct{unsigned job;uint32_t chapter;}s_work;
 static atomic_uint_fast64_t s_fg_input_ms;
+static atomic_uint_fast32_t s_adopting_prefetch_uid,s_prefetch_downloading_uid;
 static uint64_t s_fake_now=5000;
 static uint64_t now_ms(void){return s_fake_now;}
 static size_t book_layout_page_count(void){return count;}
@@ -52,13 +53,18 @@ int main(void){
  busy=true;s_work.job=WR_JOB_CLOUD_SYNC;weread_reader_input(true);assert(busy&&cancels==3&&!joins);
  busy=true;s_work.job=WR_JOB_CLOUD_SYNC;weread_reader_input(false);assert(busy&&cancels==3&&!joins);
  busy=true;s_work.job=WR_JOB_COVER;weread_reader_input(true);assert(!busy&&cancels==4&&!joins);
- busy=true;s_work.job=WR_JOB_NOTE;weread_reader_input(false);assert(busy&&cancels==4&&!joins);
+ busy=true;s_work.job=WR_JOB_PREFETCH;s_work.chapter=77;atomic_store(&s_adopting_prefetch_uid,77);weread_reader_input(false);assert(busy&&cancels==4&&!joins);
+ atomic_store(&s_adopting_prefetch_uid,0);weread_reader_input(false);assert(!busy&&cancels==5&&!joins);
+ busy=true;s_work.job=WR_JOB_NOTE;weread_reader_input(false);assert(busy&&cancels==5&&!joins);
  puts("PASS: reader input is 0ms non-blocking while cancelling prefetch on cross-chapter and cold turns");
 }
 '''
 for path in ('main/apps/app_book.c','boards/pico/src/main/apps/app_book.c'):
     source=root/path
-    assert '!edge&&wr_reader_text_turn(dir)&&wr_reader_turn_cached(dir)' in function('turn_page',source)
+    tp=function('turn_page',source)
+    assert 'if(!cross)weread_reader_input(!edge&&wr_reader_text_turn(dir)&&wr_reader_turn_cached(dir));' in tp
+    lc=function('load_chapter_at',source)
+    assert lc.index('wr_chapter_queue(')<lc.rindex('weread_reader_input(false);')
     for name in ('gesture_event','on_key'):
         assert 'weread_reader_input(wr_reader_text_page())' in function(name,source)
     assert 'weread_runtime_cancel_join()' in function('before_lock',source)

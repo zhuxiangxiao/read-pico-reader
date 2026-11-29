@@ -56,6 +56,7 @@ typedef enum {
     SCENARIO_IDLE_SAVE,
     SCENARIO_CSS_LAYER,
     SCENARIO_MIXED_40,
+    SCENARIO_LEGACY_PREV_AND_SAMPLE,
 } scenario_t;
 
 static scenario_t s_scenario;
@@ -192,14 +193,17 @@ static esp_err_t mock_request(const char *url, const char *method, const char *h
             "{\"bookId\":\"perf_scan\",\"title\":\"Scan\",\"format\":\"txt\",\"bookVersion\":100},"
             "{\"bookId\":\"perf_yield\",\"title\":\"Yield\",\"format\":\"epub\",\"bookVersion\":100},"
             "{\"bookId\":\"perf_css\",\"title\":\"Css\",\"format\":\"epub\",\"bookVersion\":100},"
-            "{\"bookId\":\"perf_mix\",\"title\":\"Mixed40\",\"format\":\"txt\",\"bookVersion\":100}"
+            "{\"bookId\":\"perf_mix\",\"title\":\"Mixed40\",\"format\":\"txt\",\"bookVersion\":100},"
+            "{\"bookId\":\"perf_prev\",\"title\":\"PrevSample\",\"format\":\"txt\",\"bookVersion\":100}"
             "]}", (unsigned)s_cur_version);
     } else if (strstr(url, "/book/chapterInfos")) {
-        if (s_scenario == SCENARIO_MIXED_40) {
+        if (s_scenario == SCENARIO_MIXED_40 || s_scenario == SCENARIO_LEGACY_PREV_AND_SAMPLE) {
             static char big_json[8192];
+            const char *bid = s_scenario == SCENARIO_MIXED_40 ? "perf_mix" : "perf_prev";
+            unsigned ch_cnt = s_scenario == SCENARIO_MIXED_40 ? 40u : 10u;
             int pos = snprintf(big_json, sizeof(big_json),
-                "{\"data\":[{\"bookId\":\"perf_mix\",\"bookVersion\":100,\"synckey\":1,\"clearAll\":1,\"updated\":[");
-            for (unsigned i = 0; i < 40; ++i) {
+                "{\"data\":[{\"bookId\":\"%s\",\"bookVersion\":100,\"synckey\":1,\"clearAll\":1,\"updated\":[", bid);
+            for (unsigned i = 0; i < ch_cnt; ++i) {
                 pos += snprintf(big_json + pos, sizeof(big_json) - (size_t)pos,
                     "%s{\"chapterUid\":%u,\"chapterIdx\":%u,\"title\":\"M%u\"}",
                     i ? "," : "", 101u + i, i + 1u, 101u + i);
@@ -278,7 +282,7 @@ static esp_err_t mock_request(const char *url, const char *method, const char *h
     } else if (strstr(url, "/book/getProgress")) {
         uint32_t puid = s_scenario == SCENARIO_BITMAP ? 20 :
                         s_scenario == SCENARIO_RESUME_SCAN ? 30 :
-                        s_scenario == SCENARIO_MIXED_40 ? 101 :
+                        (s_scenario == SCENARIO_MIXED_40 || s_scenario == SCENARIO_LEGACY_PREV_AND_SAMPLE) ? 101 :
                         (s_scenario == SCENARIO_FG_YIELD || s_scenario == SCENARIO_IDLE_SAVE) ? 40 : 10;
         snprintf(json, sizeof(json),
             "{\"book\":{\"chapterUid\":%u,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0,\"bookVersion\":%u}}",
@@ -831,6 +835,49 @@ static void test_mixed_40_scan_and_legacy_progress(void) {
     puts("PASS: [8/8] 40-chapter mixed read-only O(N) scan + legacy progress.json migration & foreign-owner archive");
 }
 
+static void test_legacy_previous_and_sample_fallback(void) {
+    s_scenario = SCENARIO_LEGACY_PREV_AND_SAMPLE;
+    assert(weread_toc_sync("perf_prev") == ESP_OK);
+    for (unsigned i = 0; i < 10; ++i) {
+        uint32_t uid = 101u + i;
+        char dir_rel[64], body_txt[64], mpath[512], ppath[544];
+        snprintf(dir_rel, sizeof(dir_rel), "chapters/v100-c%u-g1", (unsigned)uid);
+        snprintf(body_txt, sizeof(body_txt), "Prev-%u", (unsigned)uid);
+        assert(write_minimal_cached_chapter("perf_prev", dir_rel, body_txt) == ESP_OK);
+        assert(weread_chapter_legacy_manifest_path("perf_prev", uid, mpath, sizeof(mpath)) == ESP_OK);
+        assert(write_manifest_json(mpath, uid, 100, dir_rel) == ESP_OK);
+        if (i == 0) {
+            // Interrupted FAT rename leaves only chapter-<uid>.json.previous
+            snprintf(ppath, sizeof(ppath), "%s.previous", mpath);
+            assert(!rename(mpath, ppath));
+        }
+        if (i == 9) {
+            // Damaged last chapter (missing position.map): >8 sample must fall back and not batch-mark idx 9
+            char bad_map[512];
+            assert(wr_cache_path("perf_prev", "chapters/v100-c110-g1/position.map", bad_map, sizeof(bad_map)) == ESP_OK);
+            assert(!unlink(bad_map));
+        }
+    }
+    assert(weread_chapter_cached("perf_prev", 101));
+    assert(!weread_chapter_cached("perf_prev", 110));
+
+    weread_runtime_init();
+    open_and_begin("weread://perf_prev", 4000);
+    assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_prev", "scan"));
+    drain_worker();
+    unsigned cached = 0, total = 0;
+    weread_reader_cached_progress(&cached, &total);
+    // Chapters 0..8 (including 0 with .previous-only manifest) are cached; damaged ch 9 is NOT batch-marked!
+    assert(cached == 9 && total == 10);
+    assert(weread_chapter_cached("perf_prev", 101));
+    assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(!weread_reader_chapter_cached("weread://perf_prev", 9));
+    weread_reader_end(4100);
+    book_weread_close();
+    weread_runtime_stop();
+    puts("PASS: [9/9] .previous-only legacy manifest preserved and >8 damaged sample falls back without false batch marks");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 4);
     snprintf(s_root, sizeof(s_root), "%s", argv[1]);
@@ -844,6 +891,7 @@ int main(int argc, char **argv) {
     test_fg_yield_cap_and_idle_save();
     test_shared_and_private_css_layer();
     test_mixed_40_scan_and_legacy_progress();
+    test_legacy_previous_and_sample_fallback();
     puts("All test_weread_cache_perf checks passed cleanly!");
     return 0;
 }

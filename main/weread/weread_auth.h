@@ -40,6 +40,8 @@ const char *weread_auth_get_storage_root(void);
  * @return const char* Device ID string.
  */
 const char *weread_auth_get_device_id(void);
+const char *weread_auth_get_legacy_device_id(void);
+void weread_auth_clear_legacy_device_id(void);
 
 /**
  * @brief Retrieve the persistent install ID (e.g. "eink31...").

@@ -808,7 +808,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     if (err == ESP_OK) err = scan_toc_root(raw_resp, root_start, root_end, id, &entry_start, &entry_end);
 
     uint64_t new_key = 0, clear = 0;
-    size_t updated_start = 0, updated_end = 0, removed_start = 0, removed_end = 0;
+    size_t updated_start = 0, updated_end = 0, removed_start = 0, removed_end = 0, updated_count = 0;
     bool has_removed = false, removed_is_array = false;
     uint32_t version = 0;
     if (err == ESP_OK) {
@@ -845,10 +845,11 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
             }
             if (oom) err = ESP_ERR_NO_MEM;
         }
-        if (err == ESP_OK && !has_clear) clear = (key == 0 ? 1u : 0u);
         if (err == ESP_OK && (!has_key || !has_updated || (has_removed && !removed_is_array))) {
             err = ESP_ERR_INVALID_RESPONSE;
         }
+        updated_count = (err == ESP_OK) ? js_arr_count(raw_resp, updated_start, updated_end) : 0u;
+        if (err == ESP_OK && !has_clear) clear = (key == 0u || updated_count > 0u) ? 1u : 0u;
         if (err == ESP_OK && !has_ver && has_book_ver) {
             version = nested_ver;
             has_ver = true;
@@ -876,7 +877,6 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         if (clear) weread_toc_free(&old_toc);
         size_t base_count = old_toc.count;
         if (base_count > 1u) qsort(old_toc.chapters, base_count, sizeof(*old_toc.chapters), compare_uid);
-        size_t updated_count = js_arr_count(raw_resp, updated_start, updated_end);
         size_t cap = base_count + updated_count;
         if (cap > WEREAD_TOC_LIMIT) cap = WEREAD_TOC_LIMIT;
         if (cap > 0u) {
@@ -1043,7 +1043,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         tar_cache_clear();
         cJSON *urls = tars ? cJSON_GetObjectItemCaseSensitive(tars, "urls") : NULL;
         if (urls && urls->child) (void)wr_write_json(tar_path, tars);
-        else if (clear) {
+        else if (clear || tars) {
             unlink(tar_path);
             char tar_prev[528];
             if (snprintf(tar_prev, sizeof(tar_prev), "%s.previous", tar_path) < (int)sizeof(tar_prev)) unlink(tar_prev);

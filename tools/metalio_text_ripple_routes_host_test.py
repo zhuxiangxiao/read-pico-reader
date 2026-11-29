@@ -39,6 +39,7 @@ static struct {bool pending;} s_wr_jump;
 static void wr_chapter_cancel(void){s_wr_jump.pending=false;}
 static bool wr_reader_text_page(void){return false;}
 static bool wr_reader_text_turn(int dir){(void)dir;return false;}
+static bool wr_reader_turn_cached(int dir){(void)dir;return false;}
 static void weread_reader_input(bool local){(void)local;}
 static void wr_reader_move(void){}
 static int images,effect,full,s_turns,s_turn_direction,s_view,s_water_turn_dir,s_unsaved;
