@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
     assert(weread_auth_init(argv[1]) == ESP_OK && weread_client_init() == ESP_OK);
     char uid[64], url[256], code[64]; weread_qr_state_t state;
     assert(weread_auth_start_qr_login(uid, sizeof(uid), url, sizeof(url)) == ESP_OK);
-    assert(strstr(url, "https://weread.qq.com/web/confirm?pf=2&uid="));
+    assert(strstr(url, "https://open.weixin.qq.com/connect/confirm?uuid="));
     assert(weread_auth_poll_qr_login(uid, &state, code, sizeof(code)) == ESP_OK && state == WEREAD_QR_STATE_CONFIRMED);
     assert(weread_auth_exchange_code(code, NULL) == ESP_OK && weread_auth_is_authenticated());
     // 自导入封面按原生地址跳到外域时剥离凭据，拒绝降级、循环和超长Location。
@@ -126,13 +126,13 @@ int main(int argc, char **argv) {
     assert(commit_chapter(0)==100);
     offset=(uint32_t)(strstr(text.utf8,"微风")-text.utf8);
     weread_reader_navigated("weread://test_book_101",0,offset,17,text.utf8+offset);
-    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":503}}}");
+    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":503},\"/book/batchUploadProgress\":{\"status\":503}}}");
     for(unsigned i=0;i<=5;++i){
         weread_reader_tick("weread://test_book_101",0,offset,17,text.utf8+offset,1000+i*200,true);
         if(weread_runtime_busy()){result=completion();weread_runtime_result_free(&result);}
     }
     weread_reader_tick("weread://test_book_101",0,offset,17,text.utf8+offset,2200,false);
-    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":503,\"delay\":2.5}}}");
+    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":503,\"delay\":2.5},\"/book/batchUploadProgress\":{\"status\":503,\"delay\":2.5}}}");
     uint64_t handoff_started=milliseconds();
     weread_reader_flush(2200,true);
     assert(milliseconds()-handoff_started<100);
@@ -159,9 +159,9 @@ int main(int argc, char **argv) {
     // 阅读中-2063自愈换版本，NVS仍是旧身份；冷恢复必须使用TF的UID/UTF16位置。
     // A mid-read version retry changes the NVS identity; cold resume must use the TF UID/UTF16 record.
     struct stat old_identity,new_identity;assert(book_weread_stat("weread://test_book_101",&old_identity));
-    char chapter_manifest[512];snprintf(chapter_manifest,sizeof(chapter_manifest),"%s/cache/test_book_101/chapter-2.json",argv[1]);
+    char chapter_manifest[512];assert(weread_chapter_manifest_path("test_book_101",2,chapter_manifest,sizeof(chapter_manifest))==ESP_OK);
     assert(!unlink(chapter_manifest));
-    control("{\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"bookVersion\":100}]}");
+    control("{\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"format\":\"epub\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"format\":\"txt\",\"bookVersion\":100}]}");
     assert(weread_reader_prepare("weread://test_book_101",1)==ESP_OK);
     assert(book_weread_load(1,NULL,NULL,&next)==ESP_OK);
     uint32_t next_version=commit_chapter(1);assert(next_version==101);
@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
     // Zero remains a valid unknown version when it matches the current TOC.
     book_weread_close();
     assert(!unlink(chapter_manifest));
-    control("{\"book_version\":0,\"books\":[{\"bookId\":\"test_book_101\",\"bookVersion\":0},{\"bookId\":\"txt_book_202\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50}}}");
+    control("{\"book_version\":0,\"books\":[{\"bookId\":\"test_book_101\",\"format\":\"epub\",\"bookVersion\":0},{\"bookId\":\"txt_book_202\",\"format\":\"txt\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50}}}");
     assert(weread_shelf_refresh_book("test_book_101")==ESP_OK);
     assert(weread_runtime_start(WR_JOB_OPEN,"test_book_101",NULL));result=completion();
     assert(result.error==ESP_OK&&!result.conflict&&result.open_ready);weread_runtime_result_free(&result);
@@ -201,7 +201,7 @@ int main(int argc, char **argv) {
     // Measure latency under an explicit stable edition; the unknown-version resume above remains a separate guard.
     book_weread_close();
     assert(!unlink(chapter_manifest));
-    control("{\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50}}}");
+    control("{\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"format\":\"epub\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"format\":\"txt\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50}}}");
     assert(weread_shelf_refresh_book("test_book_101")==ESP_OK);
     assert(weread_runtime_start(WR_JOB_OPEN,"test_book_101",NULL));result=completion();
     assert(result.error==ESP_OK&&!result.conflict&&result.open_ready);weread_runtime_result_free(&result);
@@ -217,7 +217,7 @@ int main(int argc, char **argv) {
     {
         weread_reader_end(4900);book_weread_close();
         assert(weread_progress_note("test_book_101",1,1,0,10,0,1,"local start",1700000150)==ESP_OK);
-        control("{\"latency\":1.0,\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50,\"bookVersion\":101}}}");
+        control("{\"latency\":1.0,\"book_version\":101,\"books\":[{\"bookId\":\"test_book_101\",\"format\":\"epub\",\"bookVersion\":101},{\"bookId\":\"txt_book_202\",\"format\":\"txt\",\"bookVersion\":1}],\"progress_data\":{\"test_book_101\":{\"chapterUid\":2,\"chapterIdx\":2,\"chapterOffset\":3,\"progress\":50,\"bookVersion\":101}}}");
         uint64_t t0=milliseconds();
         assert(weread_runtime_start(WR_JOB_OPEN,"test_book_101",NULL));
         result=completion();
@@ -254,7 +254,7 @@ int main(int argc, char **argv) {
     weread_reader_tick("weread://test_book_101",1,stress_offset+3,83,stress.utf8+stress_offset+3,6000,true);
     assert(milliseconds()-saved_at<100&&!weread_runtime_busy());
     assert(weread_progress_load("test_book_101",&local)==ESP_OK&&local.dirty&&local.position_pending);
-    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":200,\"delay\":1.0,\"body\":{\"succ\":1}}}}");
+    control("{\"endpoint_errors\":{\"/book/read\":{\"status\":200,\"delay\":1.0,\"body\":{\"succ\":1}},\"/book/batchUploadProgress\":{\"status\":200,\"delay\":1.0,\"body\":{\"succ\":1}}}}");
     weread_reader_tick("weread://test_book_101",1,stress_offset+3,83,stress.utf8+stress_offset+3,6200,true);
     usleep(150000);assert(weread_runtime_busy());uint64_t input_at=milliseconds();
     weread_reader_input(true);assert(milliseconds()-input_at<100&&weread_runtime_busy());

@@ -3,26 +3,28 @@
 
 Validates:
 1. Control endpoints: /mock/control/reset, /mock/control/set_state, /mock/control/history
-2. WeRead Auth endpoints: /web/getuid, /web/getlogininfo (all states), /weblogin (type 4 & 7)
-3. Bookshelf & TOC: /shelf/sync (full & incremental), /shelf/syncbook, /book/chapterInfos
+2. WeRead Auth endpoints (E-Ink 2.1.2 BOOX): /wxticket, /connect/sdk/qrconnect, /connect/l/qrconnect (all states), signed /login (code exchange & refresh)
+3. Bookshelf & TOC: /shelf/sync (full, no-op, reject onlyBookid=1), /book/info, /book/chapterInfos
 4. Chapter download & Crypto:
    - EPUB download with encryptkey header
    - AES-128-CBC key unwrapping to password
    - ZipCrypto ZIP unpacking with decrypted password
-   - TXT TAR download and member extraction
-5. Progress: /book/getProgress, /book/read (primary & web signed fallback)
-6. Error injections: -2013, -2012, 402, 499 (-2063)
-7. Security checks: Sensitive header stripping on untrusted domains
+   - TXT TAR download and member extraction + /mock/chapter_tar/*
+5. Progress: /book/getProgress, /feature, /config, signed /book/read & /book/batchUploadProgress
+6. Error injections: -2013, -2012, 402, 499 (-2063), 429 (-10102)
+7. Security checks: Sensitive header stripping/rejection on untrusted/OAuth/unauth paths
 8. C Host Stub integration: Compiles and executes C test using esp_http_client_mock + book_weread_crypto with ASan/UBSan.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,8 +33,16 @@ import zipfile
 import tarfile
 import io
 
-# Pure python AES-128-CBC decrypt for self-contained test assertion
-from weread_mock_server import _aes128_expand_key, _AES_INV_SBOX, _gf_mul
+# Pure python AES-128-CBC decrypt and E-Ink 2.1.2 signing helpers
+from weread_mock_server import (
+    _aes128_expand_key,
+    _AES_INV_SBOX,
+    _gf_mul,
+    ThreadedHTTPServer,
+    WeReadMockRequestHandler,
+    eink_login_signature,
+    eink_sign,
+)
 
 
 def _aes128_decrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
@@ -131,11 +141,11 @@ class MockHarnessTester:
         assert code == 200
 
         # Set state
-        code, _, _ = self.req("POST", "/mock/control/set_state", {"qr_status": "NEED_OTP", "synckey": 2000})
+        code, _, _ = self.req("POST", "/mock/control/set_state", {"qr_status": "WAITING_CONFIRM", "synckey": 2000})
         assert code == 200
 
         # Make a sample API request to record in history
-        code, _, _ = self.req("GET", "/web/getuid")
+        code, _, _ = self.req("GET", "/wxticket?nonceStr=weread")
         assert code == 200
 
         # History check
@@ -144,61 +154,95 @@ class MockHarnessTester:
         hist = json.loads(body)
         assert hist["count"] >= 3
         paths = [item["path"] for item in hist["history"]]
-        assert "/web/getuid" in paths
+        assert "/wxticket" in paths
         print("  -> Control endpoints verified.")
 
     def test_auth_flow(self) -> None:
-        print("[TEST] 2. WeRead Auth endpoints: getuid, getlogininfo, weblogin...")
+        print("[TEST] 2. WeRead Auth endpoints: wxticket, qrconnect, signed /login...")
         self.req("POST", "/mock/control/reset")
 
-        # GET /web/getuid
-        code, _, body = self.req("GET", "/web/getuid?platform=desktop")
+        # GET /wxticket
+        code, _, body = self.req("GET", "/wxticket?nonceStr=weread")
         assert code == 200
-        uid_data = json.loads(body)
-        assert "uid" in uid_data["data"]
-        uid = uid_data["data"]["uid"]
+        ticket = json.loads(body)
+        assert ticket.get("signature")
+
+        # GET /connect/sdk/qrconnect
+        code, _, body = self.req(
+            "GET",
+            f"/connect/sdk/qrconnect?appid=wxab9b71ad2b90ff34&noncestr=weread&timestamp=1700000000&scope=snsapi_userinfo&signature={ticket['signature']}",
+        )
+        assert code == 200
+        qr_start = json.loads(body)
+        assert qr_start.get("errcode") == 0
+        uid = qr_start.get("uuid", "")
         assert len(uid) > 0
 
-        # POST /web/getlogininfo across all states
+        # GET /connect/l/qrconnect across all states
         states = [
-            ("WAITING_CONFIRM", lambda d: d["data"]["succeed"] is False),
-            ("NEED_OTP", lambda d: d["data"].get("logicCode") == "NEED_OTP"),
-            ("LOGIN_TIMEOUT", lambda d: d["data"].get("logicCode") == "LOGIN_TIMEOUT"),
-            ("LOGIN_CANCELLED", lambda d: d["data"].get("logicCode") == "LOGIN_CANCELLED"),
-            ("CONFIRMED", lambda d: d.get("vid") == 12345678 and d.get("skey")),
+            ("WAITING_SCAN", lambda d: d.get("wx_errcode") == 408),
+            ("WAITING_CONFIRM", lambda d: d.get("wx_errcode") == 404),
+            ("TIMEOUT", lambda d: d.get("wx_errcode") == 402),
+            ("CANCELLED", lambda d: d.get("wx_errcode") == 403),
+            ("CONFIRMED", lambda d: d.get("wx_errcode") == 405 and bool(d.get("wx_code"))),
         ]
         for st, validator in states:
             self.req("POST", "/mock/control/set_state", {"qr_status": st})
-            code, _, body = self.req("POST", "/web/getlogininfo?platform=desktop", {"uid": uid})
+            code, _, body = self.req("GET", f"/connect/l/qrconnect?f=json&uuid={urllib.parse.quote(uid)}")
             assert code == 200
             data = json.loads(body)
             assert validator(data), f"State {st} failed validation: {data}"
 
-        # POST /weblogin (deviceType=4)
-        login_body = {
-            "vid": "12345678",
-            "skey": "mock_skey_123456",
-            "code": "mock_code_abc",
-            "deviceId": "eink-test-device",
-            "deviceType": 4,
-            "deviceName": "KiikoReader",
+        # Signed POST /login rejected on bad signature
+        device_id = "eink-test-device"
+        ts_ms = 1700000000123
+        rnd = 123456
+        bad_body = {
+            "code": "mock_wx_code_xyz123",
+            "deviceId": device_id,
+            "installId": "mock_install_01",
+            "deviceType": 3,
+            "deviceName": "BOOX",
+            "timestamp": ts_ms,
+            "random": rnd,
+            "signature": "0" * 64,
         }
-        code, headers, body = self.req("POST", "/weblogin?platform=desktop&deviceType=4", login_body)
+        code, _, _ = self.req("POST", "/login", bad_body)
+        assert code == 400, f"Expected 400 on bad login signature, got {code}"
+
+        # Signed POST /login initial code exchange (deviceType=3, BOOX)
+        login_body = {
+            "code": "mock_wx_code_xyz123",
+            "deviceId": device_id,
+            "installId": "mock_install_01",
+            "deviceType": 3,
+            "deviceName": "BOOX",
+            "timestamp": ts_ms,
+            "random": rnd,
+            "signature": eink_login_signature(ts_ms, device_id, rnd),
+        }
+        code, _, body = self.req("POST", "/login", login_body)
         assert code == 200
         tokens = json.loads(body)
+        assert tokens.get("vid") == 12345678
         assert tokens.get("accessToken")
         assert tokens.get("refreshToken")
-        assert "Set-Cookie" in headers or "set-cookie" in headers
 
-        # POST /weblogin (deviceType=7 session renewal)
+        # Signed POST /login session renewal via refreshToken
+        renew_ts = 1700000060456
+        renew_rnd = 654321
         renew_body = {
             "vid": "12345678",
             "refreshToken": tokens["refreshToken"],
-            "deviceId": "eink-test-device",
-            "deviceType": 7,
-            "isFromweb": 0,
+            "deviceId": device_id,
+            "installId": "mock_install_01",
+            "deviceType": 3,
+            "deviceName": "BOOX",
+            "timestamp": renew_ts,
+            "random": renew_rnd,
+            "signature": eink_login_signature(renew_ts, device_id, renew_rnd),
         }
-        code, _, body = self.req("POST", "/weblogin?deviceType=7", renew_body)
+        code, _, body = self.req("POST", "/login", renew_body)
         assert code == 200
         renewed = json.loads(body)
         assert renewed.get("accessToken") == "mock_renewed_access_token"
@@ -216,22 +260,26 @@ class MockHarnessTester:
         assert len(shelf["lectureBooks"]) >= 1, "lectureBooks must be present for filtering tests"
         assert shelf["lectureBooks"][0]["type"] == 1
 
-        # Incremental sync
-        code, _, body = self.req("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+        # Same synckey no-op sync
+        code, _, body = self.req("GET", "/shelf/sync?synckey=1000&lectureSynckey=0")
         assert code == 200
         inc = json.loads(body)
-        assert "bookIds" in inc
-        assert inc["synckey"] == 1001
+        assert inc["books"] == []
+        assert inc["synckey"] == 1000
 
-        # Batch fetch book details (/shelf/syncbook)
-        code, _, body = self.req("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"], "albumIds": []})
+        # Legacy onlyBookid=1 rejected in E-Ink 2.1.2
+        code, _, _ = self.req("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+        assert code == 400
+
+        # Single book info (/book/info?bookId=...&myzy=1)
+        code, _, body = self.req("GET", "/book/info?bookId=test_book_101&myzy=1")
         assert code == 200
         details = json.loads(body)
-        assert len(details["books"]) == 1
-        assert details["books"][0]["bookId"] == "test_book_101"
+        assert details["bookId"] == "test_book_101"
+        assert details["version"] >= 100
 
         # Chapter TOC (/book/chapterInfos)
-        code, _, body = self.req("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"], "synckeys": [0]})
+        code, _, body = self.req("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"], "synckeys": [0], "updateTimes": [0], "maxfreeIdx": [0]})
         assert code == 200
         toc = json.loads(body)
         assert len(toc["data"]) == 1
@@ -240,7 +288,7 @@ class MockHarnessTester:
 
         # TOC with clearAll flag
         self.req("POST", "/mock/control/set_state", {"clear_all_toc": True})
-        code, _, body = self.req("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"]})
+        code, _, body = self.req("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"], "maxfreeIdx": [0]})
         assert code == 200
         toc2 = json.loads(body)
         assert toc2["data"][0]["clearAll"] == 1
@@ -289,7 +337,7 @@ class MockHarnessTester:
         print("  -> Chapter download and cryptographic unpack verified.")
 
     def test_progress_and_signatures(self) -> None:
-        print("[TEST] 5. Progress query and report (primary & web signed fallback)...")
+        print("[TEST] 5. Progress query, /feature, /config, and signed /book/read & /book/batchUploadProgress...")
         self.req("POST", "/mock/control/reset")
 
         # GET /book/getProgress
@@ -299,33 +347,83 @@ class MockHarnessTester:
         assert prog["bookId"] == "test_book_101"
         assert prog["book"]["progress"] == 15
 
-        # POST /book/read primary
-        code, _, body = self.req("POST", "/book/read", {"bookId": "test_book_101", "progress": 20})
+        # GET /feature & GET /config
+        code, _, body = self.req("GET", "/feature?synckey=0")
         assert code == 200
-        res = json.loads(body)
-        assert res["succ"] == 1
-
-        # Web signed fallback /web/book/read
-        # 1) unsigned body returns empty 200 (silent drop simulation)
-        code, _, body = self.req("POST", "/web/book/read", {"bookId": "test_book_101"})
+        guest_token = json.loads(body)["feature"]["guest_token"]
+        code, _, body = self.req("GET", "/config?token=1")
         assert code == 200
-        assert json.loads(body) == {}
+        config_token = json.loads(body)["token"]
+        assert config_token
 
-        # 2) signed body returns success
-        signed_body = {
-            "appId": "wb_test_id",
-            "b": "test_book_101_enc",
-            "c": "ch1_enc",
-            "s": "valid_signature_hash",
+        # Unsigned POST /book/read rejected
+        code, _, _ = self.req("POST", "/book/read", {"bookId": "test_book_101", "progress": 20})
+        assert code != 200
+
+        # Properly signed POST /book/read
+        vid = "12345678"
+        dev = "eink-test-device"
+        ts = 1700000100
+        rnd = 98765
+        parts = [vid, dev, dev, "test_book_101", "0", "+08:00", "0", "0"]
+        sig = eink_sign([guest_token, str(rnd), str(ts), "_".join(parts)])
+        signed_read = {
+            "appId": dev,
+            "bookId": "test_book_101",
+            "bookVersion": 100,
+            "chapterUid": 1,
+            "chapterIdx": 1,
+            "chapterOffset": 200,
+            "progress": 20,
+            "readingTime": 0,
+            "risk": 0,
+            "recordCreateTimeZone": "+08:00",
+            "hours": [],
+            "deviceId": dev,
+            "installId": "mock_install_01",
+            "timestamp": ts,
+            "random": rnd,
+            "signature": sig,
         }
-        code, _, body = self.req("POST", "/web/book/read", signed_body)
+        code, _, body = self.req("POST", "/book/read", signed_read, headers={"vid": vid, "accessToken": "mock_access_token_token"})
         assert code == 200
-        res2 = json.loads(body)
-        assert res2["succ"] == 1
+        assert json.loads(body)["succ"] == 1
+
+        # Signed POST /book/batchUploadProgress (time-only route)
+        h_ts = 1699999200
+        hours = [{"startOfHour": h_ts, "timeZone": "+08:00", "readingTime": 12, "ttsTime": 0}]
+        b_parts = [vid, dev, "", "test_book_101", "0", "+08:00", "12", "0", f"{h_ts}_+08:00_12_0"]
+        b_sig = eink_sign([guest_token, str(rnd), str(ts), "_".join(b_parts)])
+        outer_sig = hashlib.sha256(f"{ts}{config_token}{rnd}".encode("utf-8")).hexdigest()
+        batch_body = {
+            "timestamp": ts,
+            "random": rnd,
+            "signature": outer_sig,
+            "books": [
+                {
+                    "bookId": "test_book_101",
+                    "bookVersion": 100,
+                    "readingTime": 12,
+                    "risk": 0,
+                    "recordCreateTimeZone": "+08:00",
+                    "hours": hours,
+                    "deviceId": dev,
+                    "installId": "",
+                    "appId": "",
+                    "isResendReadingInfo": 1,
+                    "timestamp": ts,
+                    "random": rnd,
+                    "signature": b_sig,
+                }
+            ],
+        }
+        code, _, body = self.req("POST", "/book/batchUploadProgress", batch_body, headers={"vid": vid, "accessToken": "mock_access_token_token"})
+        assert code == 200
+        assert json.loads(body)["succ"] == 1
         print("  -> Reading progress endpoints verified.")
 
     def test_error_injections(self) -> None:
-        print("[TEST] 6. Error injections: -2013, -2012, 402, 499 (-2063)...")
+        print("[TEST] 6. Error injections: -2013, -2012, 402, 499 (-2063), 429 (-10102)...")
         # Global force -2013
         self.req("POST", "/mock/control/set_state", {
             "force_error": {"status": 401, "body": {"errcode": -2013, "errmsg": "access token expired"}}
@@ -354,6 +452,16 @@ class MockHarnessTester:
         code, _, body = self.req("GET", "/book/chapterdownload?bookId=test_book_101&chapters=1")
         assert code == 499
         assert json.loads(body)["errcode"] == -2063
+
+        # Rate limit 429 / -10102
+        self.req("POST", "/mock/control/set_state", {
+            "endpoint_errors": {
+                "/shelf/sync": {"status": 429, "body": {"errcode": -10102, "errmsg": "rate limited"}}
+            }
+        })
+        code, _, body = self.req("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
+        assert code == 429
+        assert json.loads(body)["errcode"] == -10102
 
         self.req("POST", "/mock/control/reset")
         print("  -> Error injections verified.")
@@ -419,9 +527,9 @@ int main(void) {
     assert(weread_storage_path("auth.json", path_buf, sizeof(path_buf)) == 0);
     assert(strstr(path_buf, "auth.json") != NULL);
 
-    // Test esp_http_client GET /web/getuid
+    // Test esp_http_client GET /wxticket
     esp_http_client_config_t cfg = {
-        .url = "http://127.0.0.1:8989/web/getuid?platform=desktop",
+        .url = "http://127.0.0.1:PORT_PH/wxticket?nonceStr=weread",
         .method = HTTP_METHOD_GET,
         .timeout_ms = 3000,
     };
@@ -437,12 +545,12 @@ int main(void) {
     int r = esp_http_client_read(client, resp, sizeof(resp) - 1);
     assert(r > 0);
     resp[r] = '\\0';
-    assert(strstr(resp, "uid") != NULL);
+    assert(strstr(resp, "signature") != NULL);
     esp_http_client_cleanup(client);
-    printf("[C_TEST] GET /web/getuid OK\\n");
+    printf("[C_TEST] GET /wxticket OK\\n");
 
     // Test esp_http_client GET /book/chapterdownload with encryptkey header
-    cfg.url = "http://127.0.0.1:8989/book/chapterdownload?bookId=test_book_101&chapters=0,1";
+    cfg.url = "http://127.0.0.1:PORT_PH/book/chapterdownload?bookId=test_book_101&chapters=0,1";
     client = esp_http_client_init(&cfg);
     assert(esp_http_client_open(client, 0) == ESP_OK);
     content_len = esp_http_client_fetch_headers(client);
@@ -487,7 +595,7 @@ int main(void) {
         c_src_path = "/tmp/test_weread_c_host_smoke.c"
         c_bin_path = "/tmp/test_weread_c_host_smoke"
         with open(c_src_path, "w") as f:
-            f.write(c_test_src)
+            f.write(c_test_src.replace("PORT_PH", str(self.port)))
 
         cmd = [
             os.environ.get("CC", "cc"),
@@ -510,26 +618,44 @@ int main(void) {
         assert comp.returncode == 0, f"Compilation failed:\nSTDOUT: {comp.stdout}\nSTDERR: {comp.stderr}"
 
         # Run the binary with ASan/UBSan
-        run_res = subprocess.run([c_bin_path], capture_output=True, text=True, env=os.environ.copy())
+        run_env = dict(os.environ, WEREAD_MOCK_PORT=str(self.port))
+        run_res = subprocess.run([c_bin_path], capture_output=True, text=True, env=run_env)
         assert run_res.returncode == 0, f"C host test failed:\nSTDOUT: {run_res.stdout}\nSTDERR: {run_res.stderr}"
         assert "Authentic chapter decryption & ZipCrypto unpack OK!" in run_res.stdout
         print("  -> C host stub integration with ASan/UBSan passed cleanly (zero leaks, zero errors).")
 
 
+def _server_alive(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/mock/control/health", timeout=1) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def main() -> None:
     port = int(os.environ.get("WEREAD_MOCK_PORT", "8989"))
-    tester = MockHarnessTester(port)
-
-    print(f"=== Running WeRead Mock Harness Smoke Suite on port {port} ===")
-    tester.test_control_endpoints()
-    tester.test_auth_flow()
-    tester.test_shelf_and_toc()
-    tester.test_chapter_download_and_crypto()
-    tester.test_progress_and_signatures()
-    tester.test_error_injections()
-    tester.test_security_checks()
-    tester.test_c_host_stub_integration()
-    print("=== All WeRead Mock Harness Smoke Tests PASSED successfully! ===")
+    srv = None
+    if not _server_alive(port):
+        srv = ThreadedHTTPServer(("127.0.0.1", 0), WeReadMockRequestHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+    try:
+        tester = MockHarnessTester(port)
+        print(f"=== Running WeRead Mock Harness Smoke Suite on port {port} ===")
+        tester.test_control_endpoints()
+        tester.test_auth_flow()
+        tester.test_shelf_and_toc()
+        tester.test_chapter_download_and_crypto()
+        tester.test_progress_and_signatures()
+        tester.test_error_injections()
+        tester.test_security_checks()
+        tester.test_c_host_stub_integration()
+        print("=== All WeRead Mock Harness Smoke Tests PASSED successfully! ===")
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

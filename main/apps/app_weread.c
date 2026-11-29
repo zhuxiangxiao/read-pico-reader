@@ -294,7 +294,7 @@ static void render(app_ctx_t *ctx,uint8_t *fb) {
     }
     if(!s_auth){
         if(s_qr[0])ui_wifi_qr_draw(fb,QR_AREA);else ui_text_box(fb,(EpdRect){60,340,564,130},26,"正在准备扫码登录…",EPD_DRAW_ALIGN_CENTER,false);
-        ui_text_vc(fb,342,820,21,"请在手机上完成扫码和验证码确认",EPD_DRAW_ALIGN_CENTER,false);
+        ui_text_vc(fb,342,820,21,"请用微信扫码并在手机上确认登录",EPD_DRAW_ALIGN_CENTER,false);
         ui_draw_button(fb,MAIN_ACTION,"连接 WiFi",false);ui_draw_button(fb,SIDE_ACTION,s_qr[0]?"刷新二维码":"扫码登录",false);return;
     }
     EpdRect more={420,94,92,54};ui_fill_round_rect(fb,more,18,UI_GRAY_WHITE);ui_draw_control_frame(fb,more,18,0x70);

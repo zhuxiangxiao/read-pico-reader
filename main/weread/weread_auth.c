@@ -1,6 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 kiikoread
  * SPDX-License-Identifier: Apache-2.0
- * WeRead authentication, QR login state machine, and persistence.
+ * WeRead E-Ink 2.1.2 authentication, WeChat SDK QR login state machine, and persistence.
  */
 // 网络和缓存按体积优化，保留双板原应用分区。/ Optimize network/cache code for size within the original app slots.
 #if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
@@ -9,53 +9,38 @@
 #include "weread_auth.h"
 #include "weread_client.h"
 #include "weread_store.h"
+#include "book_weread_crypto.h"
 #include "cJSON.h"
 #include "esp_log.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <errno.h>
+#include <unistd.h>
 #if defined(ESP_PLATFORM)
 #include "esp_random.h"
 #endif
 
 static char s_storage_root[256] = WEREAD_STORAGE_ROOT_DEFAULT;
 static WR_EXT_BSS char s_device_id[WEREAD_DEVICE_ID_MAX_LEN];
-static char s_device_name[WEREAD_DEVICE_NAME_MAX_LEN] = "KiikoReader";
+static WR_EXT_BSS char s_install_id[WEREAD_DEVICE_ID_MAX_LEN];
+static char s_device_name[WEREAD_DEVICE_NAME_MAX_LEN] = WEREAD_EINK_DEVICE_NAME;
 
 static WR_EXT_BSS weread_auth_session_t s_current_session;
 static bool s_authenticated = false;
+static bool s_renew_in_progress = false;
 
-typedef struct {
-    char vid[WEREAD_VID_MAX_LEN];
-    char skey[WEREAD_SKEY_MAX_LEN];
-} pending_auth_t;
+static int s_qr_last_code = 0;
+static bool s_qr_scanned = false;
+static char s_qr_uid[WEREAD_UID_MAX_LEN] = "";
 
-static WR_EXT_BSS pending_auth_t s_pending_auth;
 static bool credential(const char *text, size_t cap, bool required);
-
-static bool login_url(const cJSON *body, char *url, size_t cap) {
-    int n = snprintf(url, cap, "%s/weblogin?", weread_client_get_base_url());
-    if (n < 0 || (size_t)n >= cap) return false;
-    size_t used = (size_t)n;
-    const cJSON *field;
-    cJSON_ArrayForEach(field, body) {
-        char encoded[512], number[32];
-        const char *value = cJSON_IsString(field) ? field->valuestring : number;
-        if (cJSON_IsNumber(field)) snprintf(number, sizeof(number), "%.0f", field->valuedouble);
-        else if (!cJSON_IsString(field)) return false;
-        if (!weread_client_url_encode(value, encoded, sizeof(encoded))) return false;
-        n = snprintf(url + used, cap - used, "%s%s=%s", field == body->child ? "" : "&", field->string, encoded);
-        if (n < 0 || (size_t)n >= cap - used) return false;
-        used += (size_t)n;
-    }
-    return weread_client_is_trusted_url(url);
-}
 
 void weread_secure_zero(void *ptr, size_t len) {
     if (!ptr || len == 0) {
@@ -65,6 +50,63 @@ void weread_secure_zero(void *ptr, size_t len) {
     while (len--) {
         *p++ = 0;
     }
+}
+
+static void fill_random_bytes(uint8_t *buf, size_t len) {
+#if defined(ESP_PLATFORM)
+    esp_fill_random(buf, len);
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
+    if (fd >= 0) {
+        while (got < len) {
+            ssize_t r = read(fd, buf + got, len - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+    }
+    if (got < len) {
+        static unsigned seed = 0x51a7b3c9u;
+        seed ^= (unsigned)time(NULL) ^ (unsigned)getpid();
+        while (got < len) {
+            seed = seed * 1664525u + 1013904223u;
+            buf[got++] = (uint8_t)(seed >> 24);
+        }
+    }
+#endif
+}
+
+static unsigned random_range(unsigned lo, unsigned hi) {
+    uint32_t v = 0;
+    fill_random_bytes((uint8_t *)&v, sizeof(v));
+    return lo + (unsigned)(v % (hi - lo + 1u));
+}
+
+static void generate_digits(char *out, size_t count, bool first_max_8) {
+    uint8_t raw[32];
+    fill_random_bytes(raw, count <= sizeof(raw) ? count : sizeof(raw));
+    for (size_t i = 0; i < count; ++i) {
+        unsigned mod = (i == 0 && first_max_8) ? 9u : 10u;
+        out[i] = (char)('0' + (raw[i % sizeof(raw)] % mod));
+    }
+    out[count] = '\0';
+}
+
+static bool all_digits_len(const char *s, size_t len) {
+    if (!s || strlen(s) != len) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+static bool valid_boox_device_id(const char *id) {
+    return id && !strncmp(id, "eink334691225", 13) && all_digits_len(id + 4, 28) && id[13] <= '8';
+}
+
+static bool valid_boox_install_id(const char *id) {
+    return id && !strncmp(id, "eink31", 6) && all_digits_len(id + 4, 28) && id[6] <= '8';
 }
 
 static void ensure_dir_recursive(const char *dir) {
@@ -93,47 +135,57 @@ static void ensure_dir_recursive(const char *dir) {
 }
 
 static void generate_device_id(char *out_id, size_t cap) {
-    unsigned char b[16];
-#if defined(ESP_PLATFORM)
-    esp_fill_random(b, sizeof(b));
-#else
-    for (int i = 0; i < 16; i++) b[i] = (unsigned char)(rand() & 0xFF);
-#endif
-    b[6] = (b[6] & 0x0F) | 0x40; // Version 4
-    b[8] = (b[8] & 0x3F) | 0x80; // Variant 1
-    snprintf(out_id, cap, "eink%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    if (cap < 33) return;
+    memcpy(out_id, "eink334691225", 13);
+    generate_digits(out_id + 13, 19, true);
 }
 
-static void load_or_generate_device_id(void) {
-    char dev_path[512];
-    snprintf(dev_path, sizeof(dev_path), "%s/device_id", s_storage_root);
+static void generate_install_id(char *out_id, size_t cap) {
+    if (cap < 33) return;
+    memcpy(out_id, "eink31", 6);
+    generate_digits(out_id + 6, 26, true);
+}
 
-    FILE *f = fopen(dev_path, "rb");
+static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
+                                bool (*validate_fn)(const char *),
+                                void (*gen_fn)(char *, size_t)) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf);
+    dst[0] = '\0';
+
+    FILE *f = fopen(path, "rb");
     if (f) {
-        char buf[128];
+        char buf[128] = {0};
         if (fgets(buf, sizeof(buf), f)) {
             char *nl = strpbrk(buf, "\r\n");
             if (nl) *nl = '\0';
-            if (credential(buf, sizeof(s_device_id), true)) {
-                memcpy(s_device_id, buf, strlen(buf) + 1);
+            if (validate_fn(buf) && strlen(buf) < cap) {
+                memcpy(dst, buf, strlen(buf) + 1);
             }
         }
         fclose(f);
     }
 
-    if (s_device_id[0] == '\0') {
-        generate_device_id(s_device_id, sizeof(s_device_id));
-        int fd = open(dev_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (dst[0] == '\0') {
+        gen_fn(dst, cap);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd >= 0) {
-            write(fd, s_device_id, strlen(s_device_id));
+            ssize_t wr = write(fd, dst, strlen(dst));
+            (void)wr;
 #if !defined(ESP_PLATFORM)
             fchmod(fd, 0600);
 #endif
             close(fd);
         }
     }
+}
+
+static void load_or_generate_device_id(void) {
+    load_or_generate_id("device_id", s_device_id, sizeof(s_device_id), valid_boox_device_id, generate_device_id);
+}
+
+static void load_or_generate_install_id(void) {
+    load_or_generate_id("install_id", s_install_id, sizeof(s_install_id), valid_boox_install_id, generate_install_id);
 }
 
 esp_err_t weread_auth_init(const char *storage_root) { WR_GUARD;
@@ -148,16 +200,18 @@ esp_err_t weread_auth_init(const char *storage_root) { WR_GUARD;
         }
     }
 
-    s_device_id[0] = 0;
+    s_device_id[0] = '\0';
+    s_install_id[0] = '\0';
+    s_qr_last_code = 0;
+    s_qr_scanned = false;
+    s_qr_uid[0] = '\0';
     ensure_dir_recursive(s_storage_root);
     load_or_generate_device_id();
+    load_or_generate_install_id();
 
-    // Reset memory state
     weread_secure_zero(&s_current_session, sizeof(s_current_session));
-    weread_secure_zero(&s_pending_auth, sizeof(s_pending_auth));
     s_authenticated = false;
 
-    // Attempt to load existing credentials
     weread_auth_session_t loaded;
     memset(&loaded, 0, sizeof(loaded));
     if (weread_auth_load_session(&loaded) == ESP_OK) {
@@ -179,86 +233,140 @@ const char *weread_auth_get_device_id(void) {
     return s_device_id;
 }
 
+const char *weread_auth_get_install_id(void) {
+    if (s_install_id[0] == '\0') {
+        load_or_generate_install_id();
+    }
+    return s_install_id;
+}
+
 const char *weread_auth_get_device_name(void) {
     return s_device_name;
+}
+
+static int json_error_code(const cJSON *root) {
+    if (!root) return 0;
+    const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "errcode");
+    if (!code) code = cJSON_GetObjectItemCaseSensitive(root, "errCode");
+    if (!code) code = cJSON_GetObjectItemCaseSensitive(root, "ret");
+    return cJSON_IsNumber(code) ? (int)code->valuedouble : 0;
+}
+
+static bool is_revocation_errcode(int code) {
+    return code == WEREAD_AUTH_ERRCODE_TOKEN_INVALID ||
+           code == WEREAD_AUTH_ERRCODE_EXPIRED ||
+           code == WEREAD_AUTH_ERRCODE_LOGIN_EXPIRED;
+}
+
+static bool is_rate_limit_err(int status, int code) {
+    return status == 429 ||
+           code == WEREAD_ERR_CODE_RATE_LIMIT_1 ||
+           code == WEREAD_ERR_CODE_RATE_LIMIT_2;
+}
+
+static cJSON *auth_alias(const cJSON *root, const char *const *keys) {
+    const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+    const cJSON *user = cJSON_GetObjectItemCaseSensitive(root, "user");
+    for (unsigned i = 0; keys[i]; ++i) {
+        cJSON *v = user ? cJSON_GetObjectItemCaseSensitive(user, keys[i]) : NULL;
+        if (!v && data) v = cJSON_GetObjectItemCaseSensitive(data, keys[i]);
+        if (!v) v = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
+        if (v) return v;
+    }
+    return NULL;
 }
 
 esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr_url, size_t qr_url_cap) { WR_GUARD;
     if (!out_uid || uid_cap == 0 || !out_qr_url || qr_url_cap == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    weread_secure_zero(&s_pending_auth, sizeof(s_pending_auth));
+    out_uid[0] = '\0';
+    out_qr_url[0] = '\0';
+    s_qr_last_code = 0;
+    s_qr_scanned = false;
+    s_qr_uid[0] = '\0';
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/web/getuid?platform=desktop", weread_client_get_base_url());
+    // Step 1: GET /wxticket?nonceStr=weread
+    char url[768];
+    int un = snprintf(url, sizeof(url), "%s/wxticket?nonceStr=weread", weread_client_get_base_url());
+    if (un < 0 || (size_t)un >= sizeof(url)) return ESP_ERR_INVALID_SIZE;
 
-    const char *headers = "CLIENT_TYPE: 1\r\nX-Is-Serverside: 1\r\n";
     char *resp = NULL;
     size_t resp_len = 0;
     int status = 0;
-
-    esp_err_t err = weread_client_request(url, "GET", headers, NULL, &resp, &resp_len, &status);
+    esp_err_t err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
     if (err != ESP_OK || !resp || status != 200) {
-        if (resp) free(resp);
-        return ESP_FAIL;
+        free(resp);
+        return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
-    cJSON *root = wr_parse_json(resp,resp_len + 1);
+    cJSON *ticket = wr_parse_json(resp, resp_len + 1);
     free(resp);
-    if (!root) {
-        return ESP_FAIL;
+    resp = NULL;
+    if (!ticket) return ESP_FAIL;
+
+    const char *sig = wr_string(ticket, "signature");
+    const cJSON *ts_item = cJSON_GetObjectItemCaseSensitive(ticket, "timeStamp");
+    char ts_str[32] = "";
+    if (cJSON_IsString(ts_item) && ts_item->valuestring) {
+        wr_copy(ts_str, sizeof(ts_str), ts_item->valuestring);
+    } else if (cJSON_IsNumber(ts_item) && ts_item->valuedouble > 0) {
+        snprintf(ts_str, sizeof(ts_str), "%.0f", ts_item->valuedouble);
+    }
+    if (!sig || !*sig || !ts_str[0]) {
+        cJSON_Delete(ticket);
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
-    cJSON *uid_item = NULL;
-    cJSON *data_obj = cJSON_GetObjectItem(root, "data");
-    if (data_obj && cJSON_IsObject(data_obj)) {
-        uid_item = cJSON_GetObjectItem(data_obj, "uid");
-    }
-    if (!uid_item) {
-        uid_item = cJSON_GetObjectItem(root, "uid");
+    char enc_ts[64], enc_sig[256];
+    bool enc_ok = weread_client_url_encode(ts_str, enc_ts, sizeof(enc_ts)) &&
+                  weread_client_url_encode(sig, enc_sig, sizeof(enc_sig));
+    cJSON_Delete(ticket);
+    if (!enc_ok) return ESP_ERR_INVALID_SIZE;
+
+    // Step 2: GET open.weixin.qq.com/connect/sdk/qrconnect
+    un = snprintf(url, sizeof(url),
+                  "%s/connect/sdk/qrconnect?appid=%s&noncestr=weread&timestamp=%s"
+                  "&scope=snsapi_userinfo%%2Csnsapi_timeline%%2Csnsapi_friend&signature=%s",
+                  weread_client_get_wx_open_base_url(), WEREAD_WX_APPID, enc_ts, enc_sig);
+    if (un < 0 || (size_t)un >= sizeof(url)) return ESP_ERR_INVALID_SIZE;
+
+    resp_len = 0;
+    status = 0;
+    err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
+    if (err != ESP_OK || !resp || status != 200) {
+        free(resp);
+        return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
-    if (!uid_item || !cJSON_IsString(uid_item) || !credential(uid_item->valuestring, WEREAD_UID_MAX_LEN, true)) {
-        cJSON_Delete(root);
-        return ESP_FAIL;
+    cJSON *qr = wr_parse_json(resp, resp_len + 1);
+    free(resp);
+    if (!qr) return ESP_FAIL;
+
+    const cJSON *ec = cJSON_GetObjectItemCaseSensitive(qr, "errcode");
+    const char *uuid = wr_string(qr, "uuid");
+    if ((ec && (!cJSON_IsNumber(ec) || (int)ec->valuedouble != 0)) ||
+        !uuid || !credential(uuid, WEREAD_UID_MAX_LEN, true)) {
+        cJSON_Delete(qr);
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
-    char encoded[WEREAD_UID_MAX_LEN * 3];
-    if (!wr_copy(out_uid, uid_cap, uid_item->valuestring) ||
-        !weread_client_url_encode(uid_item->valuestring, encoded, sizeof(encoded))) {
-        cJSON_Delete(root); return ESP_ERR_INVALID_SIZE;
+    char enc_uuid[WEREAD_UID_MAX_LEN * 3];
+    if (!wr_copy(out_uid, uid_cap, uuid) ||
+        !weread_client_url_encode(uuid, enc_uuid, sizeof(enc_uuid))) {
+        cJSON_Delete(qr);
+        return ESP_ERR_INVALID_SIZE;
     }
-    int n = snprintf(out_qr_url, qr_url_cap, "%s?pf=2&uid=%s", WEREAD_WEB_CONFIRM_BASE, encoded);
-    if (n < 0 || (size_t)n >= qr_url_cap) { cJSON_Delete(root); return ESP_ERR_INVALID_SIZE; }
-
-    cJSON_Delete(root);
+    int qn = snprintf(out_qr_url, qr_url_cap, "%s?uuid=%s", WEREAD_WX_QR_CONFIRM_BASE, enc_uuid);
+    if (qn < 0 || (size_t)qn >= qr_url_cap) {
+        cJSON_Delete(qr);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    wr_copy(s_qr_uid, sizeof(s_qr_uid), uuid);
+    cJSON_Delete(qr);
     return ESP_OK;
 }
 
-static cJSON *auth_alias(cJSON *root,const char *const *keys) {
-    cJSON *data=cJSON_GetObjectItemCaseSensitive(root,"data");
-    for (unsigned i=0;keys[i];++i) {
-        cJSON *v=cJSON_GetObjectItemCaseSensitive(data,keys[i]);
-        if(!v)v=cJSON_GetObjectItemCaseSensitive(root,keys[i]);
-        if(v)return v;
-    }
-    return NULL;
-}
-static const char *const vid_keys[]={"webLoginVid","vid","userVid","user_vid","openid","wr_vid",NULL};
-static const char *const token_keys[]={"accessToken","skey","wr_skey",NULL};
-static const char *const refresh_keys[]={"refreshToken","wr_rt",NULL};
-static void auth_cookie_fields(cJSON *root) {
-    const char *cookies[]={"wr_vid","wr_skey","wr_rt"};
-    const char *const *aliases[]={vid_keys,token_keys,refresh_keys};
-    const char *names[]={"vid","accessToken","refreshToken"};
-    for(unsigned i=0;i<3;++i) {
-        char value[WEREAD_TOKEN_MAX_LEN];
-        if(!auth_alias(root,aliases[i]) && weread_client_login_cookie(cookies[i],value,sizeof(value)))
-            cJSON_AddStringToObject(root,names[i],value);
-        weread_secure_zero(value,sizeof(value));
-    }
-    weread_client_forget_login_cookies();
-}
 esp_err_t weread_auth_poll_qr_login(const char *uid, weread_qr_state_t *out_state, char *out_code, size_t code_cap) { WR_GUARD;
     if (!uid || !out_state || !credential(uid, WEREAD_UID_MAX_LEN, true)) {
         return ESP_ERR_INVALID_ARG;
@@ -268,118 +376,108 @@ esp_err_t weread_auth_poll_qr_login(const char *uid, weread_qr_state_t *out_stat
     if (out_code && code_cap > 0) {
         out_code[0] = '\0';
     }
+    if (strcmp(uid, s_qr_uid) != 0) {
+        wr_copy(s_qr_uid, sizeof(s_qr_uid), uid);
+        s_qr_last_code = 0;
+        s_qr_scanned = false;
+    }
 
-    char url[512];
-    snprintf(url, sizeof(url), "%s/web/getlogininfo?platform=desktop", weread_client_get_base_url());
+    char enc_uid[WEREAD_UID_MAX_LEN * 3];
+    if (!weread_client_url_encode(uid, enc_uid, sizeof(enc_uid))) {
+        return ESP_ERR_INVALID_SIZE;
+    }
 
-    const char *headers = "CLIENT_TYPE: 1\r\nX-Is-Serverside: 1\r\nContent-Type: application/json\r\n";
-    cJSON *request = cJSON_CreateObject();
-    if (!request || !cJSON_AddStringToObject(request, "uid", uid)) { cJSON_Delete(request); return ESP_ERR_NO_MEM; }
-    char *body = cJSON_PrintUnformatted(request); cJSON_Delete(request);
-    if (!body) return ESP_ERR_NO_MEM;
+    char url[640];
+    int un = s_qr_last_code
+        ? snprintf(url, sizeof(url), "%s/connect/l/qrconnect?f=json&uuid=%s&last=%d",
+                   weread_client_get_wx_long_base_url(), enc_uid, s_qr_last_code)
+        : snprintf(url, sizeof(url), "%s/connect/l/qrconnect?f=json&uuid=%s",
+                   weread_client_get_wx_long_base_url(), enc_uid);
+    if (un < 0 || (size_t)un >= sizeof(url)) return ESP_ERR_INVALID_SIZE;
 
     char *resp = NULL;
     size_t resp_len = 0;
     int status = 0;
-
-    esp_err_t err = weread_client_request(url, "POST", headers, body, &resp, &resp_len, &status);
-    cJSON_free(body);
+    esp_err_t err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
     if (err != ESP_OK) {
         *out_state = WEREAD_QR_STATE_ERROR;
-        if (resp) free(resp);
+        free(resp);
         return err;
     }
     if (!resp || status != 200) {
         *out_state = WEREAD_QR_STATE_ERROR;
-        if (resp) free(resp);
+        free(resp);
         return ESP_FAIL;
     }
 
-    cJSON *root = wr_parse_json(resp,resp_len + 1);
+    cJSON *root = wr_parse_json(resp, resp_len + 1);
     free(resp);
     if (!root) {
         *out_state = WEREAD_QR_STATE_ERROR;
         return ESP_FAIL;
     }
 
-    cJSON *data_obj = cJSON_GetObjectItem(root, "data");
-
-    // Look for logicCode
-    cJSON *logic_item = data_obj ? cJSON_GetObjectItem(data_obj, "logicCode") : NULL;
-    if (!logic_item) {
-        logic_item = cJSON_GetObjectItem(root, "logicCode");
-    }
-    const char *logic_code = (logic_item && cJSON_IsString(logic_item)) ? logic_item->valuestring : "";
-
-    // Look for code
-    cJSON *code_item = data_obj ? cJSON_GetObjectItem(data_obj, "code") : NULL;
-    if (!code_item) {
-        code_item = cJSON_GetObjectItem(root, "code");
-    }
-
-    // 接受顶层及data中的协议别名。/ Accept protocol aliases at root and under data.
-    cJSON *vid_item=auth_alias(root,vid_keys);
-    cJSON *skey_item=auth_alias(root,token_keys);
-
-    // Look for succeed flag
-    cJSON *succeed_item = data_obj ? cJSON_GetObjectItem(data_obj, "succeed") : NULL;
-    if (!succeed_item) {
-        succeed_item = cJSON_GetObjectItem(root, "succeed");
-    }
-
-    bool is_confirmed = false;
-    if (strcmp(logic_code, "LOGIN_SUCCESS") == 0) {
-        is_confirmed = true;
-    } else if (succeed_item && cJSON_IsTrue(succeed_item)) {
-        is_confirmed = true;
-    } else if (code_item && cJSON_IsString(code_item) && strlen(code_item->valuestring) > 0) {
-        is_confirmed = true;
-    }
-
-    if (is_confirmed) {
-        *out_state = WEREAD_QR_STATE_CONFIRMED;
-        if (code_item && cJSON_IsString(code_item) && out_code && code_cap > 0) {
-            snprintf(out_code, code_cap, "%s", code_item->valuestring);
-        }
-        if (vid_item) {
-            if (cJSON_IsNumber(vid_item)) {
-                snprintf(s_pending_auth.vid, sizeof(s_pending_auth.vid), "%.0f", vid_item->valuedouble);
-            } else if (cJSON_IsString(vid_item)) {
-                snprintf(s_pending_auth.vid, sizeof(s_pending_auth.vid), "%s", vid_item->valuestring);
-            }
-        }
-        if (skey_item && cJSON_IsString(skey_item)) {
-            snprintf(s_pending_auth.skey, sizeof(s_pending_auth.skey), "%s", skey_item->valuestring);
-        }
-    } else if (strcmp(logic_code, "NEED_OTP") == 0) {
-        *out_state = WEREAD_QR_STATE_NEED_OTP;
-    } else if (strcmp(logic_code, "WAITING_SCAN") == 0) {
-        *out_state = WEREAD_QR_STATE_WAITING_SCAN;
-    } else if (strcmp(logic_code, "WAITING_CONFIRM") == 0) {
-        *out_state = WEREAD_QR_STATE_WAITING_CONFIRM;
-    } else if (strcmp(logic_code, "LOGIN_TIMEOUT") == 0 ||
-               strcmp(logic_code, "EXPIRED") == 0 ||
-               strcmp(logic_code, "OTP_EXPIRED") == 0) {
-        *out_state = WEREAD_QR_STATE_TIMEOUT;
-    } else if (strcmp(logic_code, "LOGIN_CANCELLED") == 0 ||
-               strcmp(logic_code, "LOGIN_CANCELED") == 0) {
-        *out_state = WEREAD_QR_STATE_CANCELLED;
-    } else if (strcmp(logic_code, "LOGIN_FAILED") == 0 ||
-               strcmp(logic_code, "LOGIN_FAIL") == 0 ||
-               strcmp(logic_code, "OTP_NOT_MATCH") == 0) {
+    const cJSON *wx_err = cJSON_GetObjectItemCaseSensitive(root, "wx_errcode");
+    if (!cJSON_IsNumber(wx_err)) {
         *out_state = WEREAD_QR_STATE_ERROR;
-    } else if (succeed_item && cJSON_IsFalse(succeed_item)) {
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    int code = (int)wx_err->valuedouble;
+    if (code == 405) {
+        const char *wx_code = wr_string(root, "wx_code");
+        if (!wx_code || !*wx_code || (out_code && code_cap && strlen(wx_code) >= code_cap)) {
+            *out_state = WEREAD_QR_STATE_ERROR;
+            cJSON_Delete(root);
+            return wx_code && *wx_code ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
+        }
+        *out_state = WEREAD_QR_STATE_CONFIRMED;
+        if (out_code && code_cap > 0) {
+            wr_copy(out_code, code_cap, wx_code);
+        }
+    } else if (code == 404) {
+        s_qr_last_code = 404;
+        s_qr_scanned = true;
         *out_state = WEREAD_QR_STATE_WAITING_CONFIRM;
+    } else if (code == 408) {
+        if (s_qr_last_code != 404) s_qr_last_code = 408;
+        *out_state = s_qr_scanned ? WEREAD_QR_STATE_WAITING_CONFIRM : WEREAD_QR_STATE_WAITING_SCAN;
+    } else if (code == 402) {
+        *out_state = WEREAD_QR_STATE_TIMEOUT;
     } else {
-        // 长轮询尚未扫码时实测返回scan:0，而非logicCode。/ Unscanned real long polls return scan:0 instead of logicCode.
-        cJSON *scan=auth_alias(root,(const char *const[]){"scan",NULL});
-        if(cJSON_IsNumber(scan)&&scan->valuedouble==0) *out_state=WEREAD_QR_STATE_WAITING_SCAN;
-        else if(cJSON_IsNumber(scan)&&scan->valuedouble==1) *out_state=WEREAD_QR_STATE_WAITING_CONFIRM;
-        else *out_state=WEREAD_QR_STATE_ERROR;
+        *out_state = WEREAD_QR_STATE_CANCELLED;
     }
 
     cJSON_Delete(root);
     return ESP_OK;
+}
+
+static int64_t auth_timestamp_ms(void) {
+    time_t now = time(NULL);
+    if (now < 1) now = 1700000000;
+    return (int64_t)now * 1000LL;
+}
+
+static cJSON *build_eink_login_base(const char *dev_id, const char *dev_name) {
+    int64_t ts_ms = auth_timestamp_ms();
+    unsigned rnd = random_range(1u, 999u);
+    char sig[65];
+    if (!book_weread_eink_login_signature(ts_ms, dev_id, rnd, sig)) return NULL;
+
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return NULL;
+    if (!cJSON_AddStringToObject(body, "deviceId", dev_id) ||
+        !cJSON_AddStringToObject(body, "deviceName", dev_name) ||
+        !cJSON_AddNumberToObject(body, "deviceType", WEREAD_DEVICE_TYPE_INITIAL) ||
+        !cJSON_AddNumberToObject(body, "timestamp", (double)ts_ms) ||
+        !cJSON_AddNumberToObject(body, "random", (double)rnd) ||
+        !cJSON_AddStringToObject(body, "trackId", "") ||
+        !cJSON_AddStringToObject(body, "signature", sig)) {
+        cJSON_Delete(body);
+        return NULL;
+    }
+    return body;
 }
 
 esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out_session) { WR_GUARD;
@@ -388,98 +486,104 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
     }
 
     const char *dev_id = weread_auth_get_device_id();
+    const char *inst_id = weread_auth_get_install_id();
     const char *dev_name = weread_auth_get_device_name();
-    const char *vid = s_pending_auth.vid;
-    const char *skey = s_pending_auth.skey;
 
-    char url[2048];
-
-    char headers[512];
-    snprintf(headers, sizeof(headers),
-             "CLIENT_TYPE: 1\r\nX-Is-Serverside: 1\r\nfingerprint: %s\r\nContent-Type: application/json\r\n",
-             dev_id);
-
-    cJSON *body_json = cJSON_CreateObject();
-    cJSON_AddStringToObject(body_json, "platform", "desktop");
-    cJSON_AddStringToObject(body_json, "vid", vid);
-    cJSON_AddStringToObject(body_json, "skey", skey);
-    cJSON_AddStringToObject(body_json, "code", code);
-    cJSON_AddNumberToObject(body_json, "isAutoLogout", 0);
-    cJSON_AddStringToObject(body_json, "deviceId", dev_id);
-    cJSON_AddNumberToObject(body_json, "deviceType", WEREAD_DEVICE_TYPE_INITIAL);
-    cJSON_AddStringToObject(body_json, "deviceName", dev_name);
-
-    if (!body_json || !login_url(body_json, url, sizeof(url))) { cJSON_Delete(body_json); return ESP_ERR_INVALID_SIZE; }
-    char *body_str = cJSON_PrintUnformatted(body_json);
-    cJSON_Delete(body_json);
-    if (!body_str) {
+    cJSON *body_json = build_eink_login_base(dev_id, dev_name);
+    if (!body_json) return ESP_ERR_NO_MEM;
+    if (!cJSON_AddStringToObject(body_json, "code", code) ||
+        !cJSON_AddNumberToObject(body_json, "appFirstInstall", 1) ||
+        !cJSON_AddStringToObject(body_json, "installId", inst_id) ||
+        !cJSON_AddNumberToObject(body_json, "isAutoLogout", 0) ||
+        !cJSON_AddNumberToObject(body_json, "isFromQrcode", 1)) {
+        cJSON_Delete(body_json);
         return ESP_ERR_NO_MEM;
     }
 
+    char *body_str = cJSON_PrintUnformatted(body_json);
+    cJSON_Delete(body_json);
+    if (!body_str) return ESP_ERR_NO_MEM;
+
+    char url[512];
+    snprintf(url, sizeof(url), "%s/login", weread_client_get_base_url());
     char *resp = NULL;
     size_t resp_len = 0;
     int status = 0;
-
-    esp_err_t err = weread_client_request(url, "POST", headers, body_str, &resp, &resp_len, &status);
+    esp_err_t err = weread_client_request(url, "POST", "Content-Type: application/json\r\n",
+                                          body_str, &resp, &resp_len, &status);
+    weread_secure_zero(body_str, strlen(body_str));
     free(body_str);
 
     if (err != ESP_OK || !resp || status != 200) {
-        if (resp) free(resp);
-        return ESP_FAIL;
+        free(resp);
+        return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
-    cJSON *root = wr_parse_json(resp,resp_len + 1);
+    cJSON *root = wr_parse_json(resp, resp_len + 1);
     free(resp);
-    if (!root) {
-        return ESP_FAIL;
+    if (!root) return ESP_FAIL;
+
+    if (json_error_code(root) != 0) {
+        int ec = json_error_code(root);
+        cJSON_Delete(root);
+        return is_rate_limit_err(status, ec) ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
 
-    auth_cookie_fields(root);
-    cJSON *vid_item = auth_alias(root,vid_keys);
-    cJSON *token_item = auth_alias(root,token_keys);
-    cJSON *refresh_item = auth_alias(root,refresh_keys);
-    cJSON *name_item = auth_alias(root,(const char *const[]){"name","wxNickName","nickName",NULL});
+    static const char *const vid_keys[] = {"vid", "userVid", "user_vid", NULL};
+    static const char *const token_keys[] = {"accessToken", NULL};
+    static const char *const refresh_keys[] = {"refreshToken", NULL};
+    static const char *const name_keys[] = {"name", "wxNickName", "nickName", NULL};
+    static const char *const avatar_keys[] = {"avatar", "wxHeadImg", "headImgUrl", NULL};
 
-    if (!token_item || !cJSON_IsString(token_item) ||
-        !credential(token_item->valuestring, WEREAD_TOKEN_MAX_LEN, true) ||
-        (refresh_item && (!cJSON_IsString(refresh_item) || !credential(refresh_item->valuestring, WEREAD_TOKEN_MAX_LEN, true)))) {
+    cJSON *vid_item = auth_alias(root, vid_keys);
+    cJSON *token_item = auth_alias(root, token_keys);
+    cJSON *refresh_item = auth_alias(root, refresh_keys);
+    cJSON *name_item = auth_alias(root, name_keys);
+    cJSON *avatar_item = auth_alias(root, avatar_keys);
+
+    weread_auth_session_t candidate = {0};
+    if (vid_item) {
+        if (cJSON_IsString(vid_item)) wr_copy(candidate.vid, sizeof(candidate.vid), vid_item->valuestring);
+        else if (cJSON_IsNumber(vid_item) && vid_item->valuedouble > 0) {
+            snprintf(candidate.vid, sizeof(candidate.vid), "%.0f", vid_item->valuedouble);
+        }
+    }
+
+    if (!credential(candidate.vid, sizeof(candidate.vid), true) ||
+        !token_item || !cJSON_IsString(token_item) ||
+        !credential(token_item->valuestring, sizeof(candidate.access_token), true) ||
+        !refresh_item || !cJSON_IsString(refresh_item) ||
+        !credential(refresh_item->valuestring, sizeof(candidate.refresh_token), true)) {
+        weread_secure_zero(&candidate, sizeof(candidate));
         cJSON_Delete(root);
         return ESP_FAIL;
     }
 
-    weread_auth_session_t candidate = {0};
-
-    if (vid_item) {
-        if (cJSON_IsString(vid_item)) {
-            snprintf(candidate.vid, sizeof(candidate.vid), "%s", vid_item->valuestring);
-        } else if (cJSON_IsNumber(vid_item)) {
-            snprintf(candidate.vid, sizeof(candidate.vid), "%.0f", vid_item->valuedouble);
-        }
-    } else if (vid[0] != '\0') {
-        snprintf(candidate.vid, sizeof(candidate.vid), "%s", vid);
-    }
-
-    snprintf(candidate.access_token, sizeof(candidate.access_token), "%s", token_item->valuestring);
-    snprintf(candidate.skey, sizeof(candidate.skey), "%s", token_item->valuestring);
-
-    if (refresh_item && cJSON_IsString(refresh_item)) {
-        snprintf(candidate.refresh_token, sizeof(candidate.refresh_token), "%s", refresh_item->valuestring);
-    }
-
+    wr_copy(candidate.access_token, sizeof(candidate.access_token), token_item->valuestring);
+    snprintf(candidate.skey, sizeof(candidate.skey), "%.*s", (int)sizeof(candidate.skey) - 1, candidate.access_token);
+    wr_copy(candidate.refresh_token, sizeof(candidate.refresh_token), refresh_item->valuestring);
     if (name_item && cJSON_IsString(name_item)) {
-        snprintf(candidate.user_name, sizeof(candidate.user_name), "%s", name_item->valuestring);
+        wr_copy(candidate.user_name, sizeof(candidate.user_name), name_item->valuestring);
     }
-
-    snprintf(candidate.device_id, sizeof(candidate.device_id), "%s", dev_id);
-    snprintf(candidate.device_name, sizeof(candidate.device_name), "%s", dev_name);
+    if (avatar_item && cJSON_IsString(avatar_item)) {
+        wr_copy(candidate.avatar_url, sizeof(candidate.avatar_url), avatar_item->valuestring);
+    }
+    wr_copy(candidate.device_id, sizeof(candidate.device_id), dev_id);
+    wr_copy(candidate.install_id, sizeof(candidate.install_id), inst_id);
+    wr_copy(candidate.device_name, sizeof(candidate.device_name), dev_name);
+    wr_copy(candidate.protocol, sizeof(candidate.protocol), WEREAD_EINK_PROTOCOL_TAG);
     candidate.updated_at = (int64_t)time(NULL);
 
     esp_err_t saved = weread_auth_save_session(&candidate);
     if (saved != ESP_OK) {
-        weread_secure_zero(&candidate, sizeof(candidate)); cJSON_Delete(root); return saved;
+        weread_secure_zero(&candidate, sizeof(candidate));
+        cJSON_Delete(root);
+        return saved;
     }
     memcpy(&s_current_session, &candidate, sizeof(candidate));
     s_authenticated = true;
+    s_qr_last_code = 0;
+    s_qr_scanned = false;
 
     if (out_session) {
         memcpy(out_session, &candidate, sizeof(weread_auth_session_t));
@@ -491,92 +595,138 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
 }
 
 esp_err_t weread_auth_renew_session(weread_auth_session_t *session) { WR_MEMORY_SCOPE;
+    if (s_renew_in_progress) return ESP_ERR_INVALID_STATE;
     weread_auth_session_t snap;
-    char dev_id[WEREAD_DEVICE_ID_MAX_LEN], dev_name[WEREAD_DEVICE_NAME_MAX_LEN];
+    char dev_id[WEREAD_DEVICE_ID_MAX_LEN], inst_id[WEREAD_DEVICE_ID_MAX_LEN], dev_name[WEREAD_DEVICE_NAME_MAX_LEN];
     {
         WR_GUARD;
         weread_auth_session_t *target = session ? session : &s_current_session;
         if (target->refresh_token[0] == '\0') return ESP_ERR_INVALID_STATE;
         snap = *target;
-        snprintf(dev_id, sizeof(dev_id), "%s", target->device_id[0] ? target->device_id : weread_auth_get_device_id());
-        snprintf(dev_name, sizeof(dev_name), "%s", target->device_name[0] ? target->device_name : weread_auth_get_device_name());
+        wr_copy(dev_id, sizeof(dev_id), target->device_id[0] ? target->device_id : weread_auth_get_device_id());
+        wr_copy(inst_id, sizeof(inst_id), target->install_id[0] ? target->install_id : weread_auth_get_install_id());
+        wr_copy(dev_name, sizeof(dev_name), target->device_name[0] ? target->device_name : weread_auth_get_device_name());
+        s_renew_in_progress = true;
     }
 
-    char *url = wr_alloc(2048);
-    char *headers = wr_alloc(512);
-    if (!url || !headers) {
+    cJSON *body_json = build_eink_login_base(dev_id, dev_name);
+    if (!body_json ||
+        !cJSON_AddStringToObject(body_json, "refreshToken", snap.refresh_token) ||
+        !cJSON_AddNumberToObject(body_json, "inBackground", 0) ||
+        !cJSON_AddNumberToObject(body_json, "kickType", 1) ||
+        !cJSON_AddStringToObject(body_json, "refCgi", "")) {
+        cJSON_Delete(body_json);
         weread_secure_zero(&snap, sizeof(snap));
-        free(url); free(headers); return ESP_ERR_NO_MEM;
-    }
-    snprintf(headers, 512, "CLIENT_TYPE: 1\r\nX-Is-Serverside: 1\r\nfingerprint: %s\r\nContent-Type: application/json\r\n", dev_id);
-
-    cJSON *body_json = cJSON_CreateObject();
-    if (body_json) {
-        cJSON_AddStringToObject(body_json, "vid", snap.vid);
-        cJSON_AddStringToObject(body_json, "refreshToken", snap.refresh_token);
-        cJSON_AddStringToObject(body_json, "deviceId", dev_id);
-        cJSON_AddNumberToObject(body_json, "deviceType", WEREAD_DEVICE_TYPE_RENEW);
-        cJSON_AddStringToObject(body_json, "deviceName", dev_name);
-        cJSON_AddNumberToObject(body_json, "isFromweb", 0);
+        s_renew_in_progress = false;
+        return ESP_ERR_NO_MEM;
     }
 
-    if (!body_json || !login_url(body_json, url, 2048)) {
-        weread_secure_zero(&snap, sizeof(snap));
-        cJSON_Delete(body_json); free(url); free(headers); return ESP_ERR_INVALID_SIZE;
-    }
     char *body_str = cJSON_PrintUnformatted(body_json);
     cJSON_Delete(body_json);
     if (!body_str) {
         weread_secure_zero(&snap, sizeof(snap));
-        free(url); free(headers); return ESP_ERR_NO_MEM;
+        s_renew_in_progress = false;
+        return ESP_ERR_NO_MEM;
     }
 
+    char url[512];
+    snprintf(url, sizeof(url), "%s/login", weread_client_get_base_url());
     char *resp = NULL;
     size_t resp_len = 0;
     int status = 0;
-
-    // Use transport callback directly to avoid recursive renewal loops in client
-    esp_err_t err = weread_client_request(url, "POST", headers, body_str, &resp, &resp_len, &status);
+    esp_err_t err = weread_client_request(url, "POST", "Content-Type: application/json\r\n",
+                                          body_str, &resp, &resp_len, &status);
     weread_secure_zero(body_str, strlen(body_str));
-    free(body_str); free(url); free(headers);
+    free(body_str);
+    s_renew_in_progress = false;
 
-    if (err != ESP_OK || !resp || (status != 200 && status != 401)) {
+    if (err != ESP_OK || !resp) {
         weread_secure_zero(&snap, sizeof(snap));
-        if (resp) free(resp);
+        free(resp);
+        return err != ESP_OK ? err : ESP_FAIL;
+    }
+    if (status == 429) {
+        weread_secure_zero(&snap, sizeof(snap));
+        free(resp);
+        return ESP_ERR_TIMEOUT;
+    }
+    if (status != 200 && status != 401) {
+        weread_secure_zero(&snap, sizeof(snap));
+        free(resp);
         return ESP_FAIL;
     }
 
-    cJSON *root = wr_parse_json(resp,resp_len + 1);
+    cJSON *root = wr_parse_json(resp, resp_len + 1);
     free(resp);
     if (!root) {
         weread_secure_zero(&snap, sizeof(snap));
         return ESP_FAIL;
     }
 
-    auth_cookie_fields(root);
-    cJSON *tok_item = auth_alias(root,token_keys);
-
-    if (!tok_item) tok_item = cJSON_GetObjectItem(root, "skey");
-
-    if (!tok_item || !cJSON_IsString(tok_item) || !credential(tok_item->valuestring, WEREAD_TOKEN_MAX_LEN, true)) {
-        const cJSON *code = auth_alias(root,(const char *const[]){"errCode","errcode","ret",NULL});
-        bool revoked = cJSON_IsNumber(code) && code->valuedouble == WEREAD_AUTH_ERRCODE_EXPIRED;
+    int code = json_error_code(root);
+    if (is_rate_limit_err(status, code)) {
         cJSON_Delete(root);
         weread_secure_zero(&snap, sizeof(snap));
-        if (revoked) { WR_GUARD; weread_auth_clear_session(); return ESP_ERR_INVALID_STATE; }
+        return ESP_ERR_TIMEOUT;
+    }
+
+    static const char *const vid_keys[] = {"vid", "userVid", "user_vid", NULL};
+    static const char *const token_keys[] = {"accessToken", NULL};
+    static const char *const refresh_keys[] = {"refreshToken", NULL};
+
+    cJSON *tok_item = auth_alias(root, token_keys);
+    if (!tok_item || !cJSON_IsString(tok_item) ||
+        !credential(tok_item->valuestring, sizeof(snap.access_token), true)) {
+        bool revoked = is_revocation_errcode(code);
+        cJSON_Delete(root);
+        weread_secure_zero(&snap, sizeof(snap));
+        if (revoked) {
+            WR_GUARD;
+            weread_auth_clear_session();
+            return ESP_ERR_INVALID_STATE;
+        }
         return ESP_FAIL;
     }
 
-    cJSON *rt_item = auth_alias(root,refresh_keys);
-    if (rt_item && (!cJSON_IsString(rt_item) || !credential(rt_item->valuestring, WEREAD_TOKEN_MAX_LEN, true))) {
-        weread_secure_zero(&snap, sizeof(snap));
-        cJSON_Delete(root); return ESP_ERR_INVALID_RESPONSE;
+    cJSON *vid_item = auth_alias(root, vid_keys);
+    if (vid_item) {
+        char returned_vid[WEREAD_VID_MAX_LEN] = "";
+        if (cJSON_IsString(vid_item)) wr_copy(returned_vid, sizeof(returned_vid), vid_item->valuestring);
+        else if (cJSON_IsNumber(vid_item) && vid_item->valuedouble > 0) {
+            snprintf(returned_vid, sizeof(returned_vid), "%.0f", vid_item->valuedouble);
+        }
+        if (returned_vid[0] && snap.vid[0] && strcmp(returned_vid, snap.vid) != 0) {
+            cJSON_Delete(root);
+            weread_secure_zero(&snap, sizeof(snap));
+            return ESP_ERR_INVALID_RESPONSE;
+        }
     }
-    snprintf(snap.access_token, sizeof(snap.access_token), "%s", tok_item->valuestring);
-    snprintf(snap.skey, sizeof(snap.skey), "%.*s", (int)sizeof(snap.skey) - 1, tok_item->valuestring);
-    if (rt_item) snprintf(snap.refresh_token, sizeof(snap.refresh_token), "%s", rt_item->valuestring);
+
+    cJSON *rt_item = auth_alias(root, refresh_keys);
+    if (rt_item && (!cJSON_IsString(rt_item) || !credential(rt_item->valuestring, sizeof(snap.refresh_token), true))) {
+        cJSON_Delete(root);
+        weread_secure_zero(&snap, sizeof(snap));
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    wr_copy(snap.access_token, sizeof(snap.access_token), tok_item->valuestring);
+    snprintf(snap.skey, sizeof(snap.skey), "%.*s", (int)sizeof(snap.skey) - 1, snap.access_token);
+    if (rt_item) {
+        wr_copy(snap.refresh_token, sizeof(snap.refresh_token), rt_item->valuestring);
+    }
+    wr_copy(snap.device_id, sizeof(snap.device_id), dev_id);
+    wr_copy(snap.install_id, sizeof(snap.install_id), inst_id);
+    wr_copy(snap.device_name, sizeof(snap.device_name), dev_name);
+    wr_copy(snap.protocol, sizeof(snap.protocol), WEREAD_EINK_PROTOCOL_TAG);
     snap.updated_at = (int64_t)time(NULL);
+
     WR_GUARD;
+    if (!session && (!s_authenticated || strcmp(s_current_session.vid, snap.vid) != 0 ||
+                     strcmp(s_current_session.device_id, snap.device_id) != 0)) {
+        weread_secure_zero(&snap, sizeof(snap));
+        cJSON_Delete(root);
+        return ESP_ERR_INVALID_STATE;
+    }
     weread_auth_session_t *target = session ? session : &s_current_session;
     esp_err_t saved = weread_auth_save_session(&snap);
     if (saved == ESP_OK) {
@@ -585,7 +735,8 @@ esp_err_t weread_auth_renew_session(weread_auth_session_t *session) { WR_MEMORY_
         s_authenticated = true;
     }
     weread_secure_zero(&snap, sizeof(snap));
-    cJSON_Delete(root); return saved;
+    cJSON_Delete(root);
+    return saved;
 }
 
 static bool credential(const char *text, size_t cap, bool required) {
@@ -601,17 +752,24 @@ esp_err_t weread_auth_save_session(const weread_auth_session_t *session) { WR_GU
         !credential(session->access_token, sizeof(session->access_token), true) ||
         !credential(session->refresh_token, sizeof(session->refresh_token), true) ||
         !credential(session->device_id, sizeof(session->device_id), false) ||
+        !credential(session->install_id, sizeof(session->install_id), false) ||
         !memchr(session->device_name, 0, sizeof(session->device_name)) ||
         !memchr(session->user_name, 0, sizeof(session->user_name)) ||
         !memchr(session->avatar_url, 0, sizeof(session->avatar_url))) return ESP_ERR_INVALID_ARG;
+
+    const char *dev_id = session->device_id[0] ? session->device_id : weread_auth_get_device_id();
+    const char *inst_id = session->install_id[0] ? session->install_id : weread_auth_get_install_id();
+    const char *dev_name = session->device_name[0] ? session->device_name : weread_auth_get_device_name();
+
     cJSON *root = cJSON_CreateObject();
     if (!root) return ESP_ERR_NO_MEM;
-    bool ok = cJSON_AddStringToObject(root, "vid", session->vid) &&
-        cJSON_AddStringToObject(root, "skey", session->access_token) &&
+    bool ok = cJSON_AddStringToObject(root, "protocol", WEREAD_EINK_PROTOCOL_TAG) &&
+        cJSON_AddStringToObject(root, "vid", session->vid) &&
         cJSON_AddStringToObject(root, "accessToken", session->access_token) &&
         cJSON_AddStringToObject(root, "refreshToken", session->refresh_token) &&
-        cJSON_AddStringToObject(root, "deviceId", session->device_id) &&
-        cJSON_AddStringToObject(root, "deviceName", session->device_name) &&
+        cJSON_AddStringToObject(root, "deviceId", dev_id) &&
+        cJSON_AddStringToObject(root, "installId", inst_id) &&
+        cJSON_AddStringToObject(root, "deviceName", dev_name) &&
         cJSON_AddStringToObject(root, "wxNickName", session->user_name) &&
         cJSON_AddStringToObject(root, "wxHeadImg", session->avatar_url) &&
         cJSON_AddNumberToObject(root, "updatedAt", (double)session->updated_at);
@@ -630,6 +788,21 @@ esp_err_t weread_auth_load_session(weread_auth_session_t *out_session) { WR_GUAR
     char path[512]; snprintf(path, sizeof(path), "%s/%s", s_storage_root, WEREAD_AUTH_FILE_NAME);
     cJSON *root = NULL;
     esp_err_t err = wr_read_json(path, &root);
+
+    // 旧版 reMarkable 会话无 E-Ink 2.1.2 协议标记或 installId：只清理认证文件，保留全部本地书架/章节/进度缓存。
+    // Legacy reMarkable auth lacks protocol="eink212" or installId: retire only auth files while keeping all cached data.
+    if (err == ESP_OK) {
+        const char *proto = wr_string(root, "protocol");
+        const char *inst = wr_string(root, "installId");
+        if (!proto || strcmp(proto, WEREAD_EINK_PROTOCOL_TAG) != 0 || !inst || !*inst) {
+            cJSON_Delete(root);
+            (void)weread_auth_clear_session();
+            weread_secure_zero(out_session, sizeof(*out_session));
+            ESP_LOGI("weread", "legacy auth migrated; re-login required");
+            return ESP_ERR_NOT_FOUND;
+        }
+    }
+
     weread_auth_session_t candidate = {0};
     const char *vid = wr_string(root, "vid"), *token = wr_string(root, "accessToken");
     if (!token) token = wr_string(root, "skey");
@@ -640,33 +813,49 @@ esp_err_t weread_auth_load_session(weread_auth_session_t *out_session) { WR_GUAR
         !credential(candidate.vid, sizeof(candidate.vid), true) ||
         !credential(candidate.access_token, sizeof(candidate.access_token), true) ||
         !credential(candidate.refresh_token, sizeof(candidate.refresh_token), true))) err = ESP_ERR_INVALID_RESPONSE;
-    const char *keys[] = {"deviceId", "deviceName", "wxNickName", "wxHeadImg"};
-    char *dest[] = {candidate.device_id, candidate.device_name, candidate.user_name, candidate.avatar_url};
-    size_t caps[] = {sizeof(candidate.device_id), sizeof(candidate.device_name), sizeof(candidate.user_name), sizeof(candidate.avatar_url)};
-    for (size_t i = 0; i < 4 && err == ESP_OK; ++i) {
+
+    const char *keys[] = {"deviceId", "installId", "deviceName", "wxNickName", "wxHeadImg", "protocol"};
+    char *dest[] = {candidate.device_id, candidate.install_id, candidate.device_name, candidate.user_name, candidate.avatar_url, candidate.protocol};
+    size_t caps[] = {sizeof(candidate.device_id), sizeof(candidate.install_id), sizeof(candidate.device_name), sizeof(candidate.user_name), sizeof(candidate.avatar_url), sizeof(candidate.protocol)};
+    for (size_t i = 0; i < 6 && err == ESP_OK; ++i) {
         const char *v = wr_string(root, keys[i]);
         if (v && !wr_copy(dest[i], caps[i], v)) err = ESP_ERR_INVALID_RESPONSE;
     }
-    if (err == ESP_OK && !credential(candidate.device_id, sizeof(candidate.device_id), false)) err = ESP_ERR_INVALID_RESPONSE;
-    uint64_t time = 0; wr_uint(root, "updatedAt", &time); candidate.updated_at = (int64_t)time;
+    if (err == ESP_OK &&
+        (!credential(candidate.device_id, sizeof(candidate.device_id), false) ||
+         !credential(candidate.install_id, sizeof(candidate.install_id), true))) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err == ESP_OK && !candidate.device_id[0]) {
+        wr_copy(candidate.device_id, sizeof(candidate.device_id), weread_auth_get_device_id());
+    }
+    if (err == ESP_OK && !candidate.device_name[0]) {
+        wr_copy(candidate.device_name, sizeof(candidate.device_name), weread_auth_get_device_name());
+    }
+    uint64_t tval = 0; wr_uint(root, "updatedAt", &tval); candidate.updated_at = (int64_t)tval;
     if (err == ESP_OK) {
         snprintf(candidate.skey, sizeof(candidate.skey), "%.*s", (int)sizeof(candidate.skey) - 1, candidate.access_token);
         memcpy(out_session, &candidate, sizeof(candidate));
         memcpy(&s_current_session, &candidate, sizeof(candidate));
         s_authenticated = true;
     } else {
-        weread_secure_zero(&s_current_session, sizeof(s_current_session)); s_authenticated = false;
+        weread_secure_zero(&s_current_session, sizeof(s_current_session));
+        s_authenticated = false;
         weread_secure_zero(out_session, sizeof(*out_session));
     }
     weread_secure_zero(&candidate, sizeof(candidate));
-    cJSON_Delete(root); return err;
+    cJSON_Delete(root);
+    return err;
 }
 
 void weread_auth_forget_session(void) { WR_GUARD;
-    weread_secure_zero(&s_current_session,sizeof(s_current_session));
-    weread_secure_zero(&s_pending_auth,sizeof(s_pending_auth));
-    weread_client_forget_login_cookies();s_authenticated=false;
+    weread_secure_zero(&s_current_session, sizeof(s_current_session));
+    s_authenticated = false;
+    s_qr_last_code = 0;
+    s_qr_scanned = false;
+    s_qr_uid[0] = '\0';
 }
+
 esp_err_t weread_auth_clear_session(void) { WR_GUARD;
     char auth_path[512];
     char tmp_path[512];

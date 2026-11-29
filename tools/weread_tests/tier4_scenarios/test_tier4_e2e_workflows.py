@@ -61,36 +61,33 @@ def test_scenario1_first_time_user_onboarding_and_shelf_sync() -> None:
         client.set_wifi_enabled(True)
         assert client.wifi_enabled is True
 
-        # Step 1.2: App requests QR login UID and constructs WeChat confirm URL
+        # Step 1.2: App requests QR login UUID and constructs WeChat confirm URL
         uid, qr_url = client.login_qr_get_uid()
         assert len(uid) > 0
-        assert qr_url == f"https://weread.qq.com/web/confirm?pf=2&uid={uid}"
+        assert qr_url == f"https://open.weixin.qq.com/connect/confirm?uuid={uid}"
 
         # Step 1.3: Poll QR scan status through state transitions
-        # State A: WAITING_CONFIRM
-        client.mock_set_state({"qr_status": "WAITING_CONFIRM"})
+        # State A: WAITING_SCAN
+        client.mock_set_state({"qr_status": "WAITING_SCAN"})
         poll1 = client.login_qr_poll(uid)
-        assert poll1["data"]["succeed"] is False
+        assert poll1["wx_errcode"] == 408
 
-        # State B: NEED_OTP
-        client.mock_set_state({"qr_status": "NEED_OTP"})
+        # State B: WAITING_CONFIRM
+        client.mock_set_state({"qr_status": "WAITING_CONFIRM"})
         poll2 = client.login_qr_poll(uid)
-        assert poll2["data"].get("logicCode") == "NEED_OTP"
+        assert poll2["wx_errcode"] == 404
 
         # State C: CONFIRMED
         client.mock_set_state({"qr_status": "CONFIRMED"})
         poll3 = client.login_qr_poll(uid)
-        assert poll3.get("vid") == 12345678
-        assert poll3.get("skey") == "mock_skey_123456"
-        assert poll3.get("code") == "mock_qr_code_xyz123"
+        assert poll3.get("wx_errcode") == 405
+        assert poll3.get("wx_code") == "mock_wx_code_xyz123"
 
-        # Step 1.4: Device Token Exchange (POST /weblogin deviceType=4)
+        # Step 1.4: Device Token Exchange (signed POST /login deviceType=3, BOOX)
         auth = client.login_device_exchange(
-            vid="12345678",
-            skey="mock_skey_123456",
-            code="mock_qr_code_xyz123",
+            code=poll3["wx_code"],
             device_id="kiiko-dev-pico",
-            device_name="KiikoReader",
+            device_name="BOOX",
         )
         assert auth["accessToken"] == "mock_access_token_token"
         assert auth["refreshToken"] == "mock_refresh_token_xyz"
@@ -110,7 +107,7 @@ def test_scenario1_first_time_user_onboarding_and_shelf_sync() -> None:
             assert b.get("format") != "audio"
             assert b.get("type", 0) != 1
 
-        # Step 1.6: Batch Metadata Sync (POST /shelf/syncbook)
+        # Step 1.6: Per-Book Info Refresh (GET /book/info?bookId=...&myzy=1)
         book_ids = [b["bookId"] for b in shelf["books"]]
         details = client.sync_book_details(book_ids)
         assert len(details) >= 2
@@ -217,6 +214,16 @@ def test_scenario3_commuter_flight_offline_reading_and_post_flight_sync() -> Non
         storage = WereadStorage(temp_dir)
         client = WereadClient(port, storage)
         client.mock_reset()
+        storage.save_auth({
+            "protocol": "eink212",
+            "vid": "12345678",
+            "accessToken": "mock_access_token_token",
+            "refreshToken": "mock_refresh_token_xyz",
+            "deviceId": "kiiko-dev-pico",
+            "installId": "mock_install_01",
+            "deviceName": "BOOX",
+            "updatedAt": int(time.time()),
+        })
 
         # Pre-cached bookshelf with 2 books
         t0 = int(time.time()) - 3600
@@ -347,11 +354,11 @@ def test_scenario4_session_expiry_during_multi_chapter_reading() -> None:
         assert updated_auth is not None
         assert updated_auth["accessToken"] == "mock_renewed_access_token"
 
-        # Check mock server history: chapter 4 download failed -> /weblogin renewal -> replay succeeded
+        # Check mock server history: chapter 4 download failed -> /login renewal -> replay succeeded
         hist = client.mock_get_history()
-        weblogin_calls = [h for h in hist if "/weblogin" in h["path"]]
-        assert len(weblogin_calls) == 1
-        assert weblogin_calls[0]["query"].get("deviceType") == ["7"] or "deviceType=7" in weblogin_calls[0]["url"]
+        login_calls = [h for h in hist if h["path"] == "/login"]
+        assert len(login_calls) == 1
+        assert json.loads(login_calls[0]["body"]).get("refreshToken")
 
         print("  -> Scenario 4 passed successfully.")
 
@@ -446,13 +453,13 @@ def test_scenario6_account_logout_and_clean_storage_sanitization() -> None:
         assert not os.path.exists(storage.auth_file)
 
         # Step 6.4: Zero Credential Leakage: subsequent requests carry ZERO sensitive headers
-        status, _, _ = client.request("GET", "/web/getuid?platform=desktop")
+        status, _, _ = client.request("GET", "/wxticket?nonceStr=weread")
         assert status == 200
 
         hist = client.mock_get_history()
-        getuid_reqs = [h for h in hist if h["path"] == "/web/getuid"]
-        assert len(getuid_reqs) >= 1
-        headers_after_logout = getuid_reqs[-1]["headers"]
+        ticket_reqs = [h for h in hist if h["path"] == "/wxticket"]
+        assert len(ticket_reqs) >= 1
+        headers_after_logout = ticket_reqs[-1]["headers"]
         assert "cookie" not in headers_after_logout
         assert "authorization" not in headers_after_logout
         assert "accesstoken" not in headers_after_logout
@@ -461,7 +468,7 @@ def test_scenario6_account_logout_and_clean_storage_sanitization() -> None:
         # Step 6.5: UI State Reset: QR Login view is ready for new login
         new_uid, new_qr_url = client.login_qr_get_uid()
         assert len(new_uid) > 0
-        assert "https://weread.qq.com/web/confirm" in new_qr_url
+        assert "https://open.weixin.qq.com/connect/confirm" in new_qr_url
 
         print("  -> Scenario 6 passed successfully.")
 

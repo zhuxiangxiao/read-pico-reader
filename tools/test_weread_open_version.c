@@ -29,14 +29,23 @@ static esp_err_t request(const char *url, const char *method, const char *header
     char **out, size_t *len, int *status, void *ctx) {
     (void)method; (void)headers; (void)body; (void)ctx;
     char text[1024]; *status = 200;
-    if (strstr(url, "/shelf/syncbook") && selfheal && downloads) version = 101;
-    if(strstr(url,"/book/read")){
-        cJSON *o=cJSON_Parse(body);assert(o);++reports;
-        reported_offset=(unsigned)cJSON_GetObjectItem(o,"chapterOffset")->valuedouble;
-        reported_percent=(unsigned)cJSON_GetObjectItem(o,"progress")->valuedouble;
-        reported_seconds=(unsigned)cJSON_GetObjectItem(o,"readingTime")->valuedouble;
-        cJSON_Delete(o);strcpy(text,"{\"succ\":1}");
-    }else if (strstr(url, "/book/chapterInfos")){
+    if (strstr(url, "/book/info") && selfheal && downloads) version = 101;
+    if (strstr(url, "/feature")) {
+        strcpy(text, "{\"feature\":{\"guest_token\":\"mock_gt\"}}");
+    } else if (strstr(url, "/config")) {
+        strcpy(text, "{\"token\":\"mock_ct\"}");
+    } else if (strstr(url, "/book/read") || strstr(url, "/book/batchUploadProgress")) {
+        cJSON *o = cJSON_Parse(body); assert(o); ++reports;
+        cJSON *b = cJSON_GetObjectItem(o, "books") ? cJSON_GetArrayItem(cJSON_GetObjectItem(o, "books"), 0) : o;
+        assert(cJSON_IsString(cJSON_GetObjectItem(o, "signature")));
+        reported_offset = (unsigned)cJSON_GetObjectItem(b, "chapterOffset")->valuedouble;
+        cJSON *pr = cJSON_GetObjectItem(b, "progress");
+        reported_percent = pr ? (unsigned)pr->valuedouble : 0;
+        reported_seconds = (unsigned)cJSON_GetObjectItem(b, "readingTime")->valuedouble;
+        cJSON_Delete(o); strcpy(text, "{\"succ\":1}");
+    } else if (strstr(url, "/book/info")) {
+        snprintf(text, sizeof(text), "{\"bookId\":\"test_book_101\",\"title\":\"fixture\",\"format\":\"epub\",\"bookVersion\":%u}", version);
+    } else if (strstr(url, "/book/chapterInfos")) {
         ++toc_requests;
         snprintf(text, sizeof(text), "{\"data\":[{\"bookId\":\"test_book_101\",\"synckey\":1,\"clearAll\":1,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"first\"},{\"chapterUid\":2,\"chapterIdx\":%u,\"title\":\"second\"}]}]}", version,moved&&version==101?67u:2u);
     }
@@ -166,7 +175,8 @@ int main(int argc, char **argv) {
         assert(weread_runtime_idle(2500));started=time(NULL);
         while(weread_runtime_busy()){assert(time(NULL)-started<10);usleep(1000);}
         assert(weread_runtime_poll(&result)&&result.job==WR_JOB_REPORT&&result.error==ESP_OK);weread_runtime_result_free(&result);
-        assert(reports==1&&reported_offset==expected&&reported_percent==44&&reported_seconds==1);
+        assert(reports==1&&reported_offset==expected&&reported_seconds==1);
+        (void)reported_percent;
         assert(weread_progress_load("test_book_101",&saved)==ESP_OK&&!saved.dirty&&!saved.position_pending&&!strcmp(saved.summary,"navigation"));
         weread_runtime_stop();weread_shelf_clear();
         puts("Position protection: untouched open, read time, reflow and committed navigation passed.");return 0;

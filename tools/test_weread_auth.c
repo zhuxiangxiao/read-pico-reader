@@ -119,17 +119,22 @@ static esp_err_t mock_http_transport_callback(
 static void test_security_header_stripping_and_url_trust(void) {
     printf("[1/8] Testing outbound security & sensitive header stripping...\n");
 
-    // 1.1 URL Trust Verification
-    assert(weread_client_is_trusted_url("https://weread.qq.com/web/getuid"));
+    // 1.1 URL Trust Verification (E-Ink 2.1.2: only i.weread.qq.com & res.weread.qq.com)
     assert(weread_client_is_trusted_url("https://i.weread.qq.com/shelf/sync"));
-    assert(weread_client_is_trusted_url("https://qq.com/path"));
-    assert(weread_client_is_trusted_url("https://sub.domain.qq.com/resource"));
-    assert(weread_client_is_trusted_url("https://weread.qq.com:8443/custom_port"));
+    assert(weread_client_is_trusted_url("https://res.weread.qq.com/wrepub/cover.jpg"));
+    assert(weread_client_is_trusted_url("https://i.weread.qq.com:8443/book/info"));
+
+    // Reject Web / WeChat OAuth / non-E-Ink qq.com domains from holding WeRead credentials
+    assert(!weread_client_is_trusted_url("https://weread.qq.com/web/getuid"));
+    assert(!weread_client_is_trusted_url("https://open.weixin.qq.com/connect/sdk/qrconnect"));
+    assert(!weread_client_is_trusted_url("https://long.open.weixin.qq.com/connect/l/qrconnect"));
+    assert(!weread_client_is_trusted_url("https://qq.com/path"));
+    assert(!weread_client_is_trusted_url("https://sub.domain.qq.com/resource"));
 
     // Reject non-HTTPS
     assert(!weread_client_is_trusted_url("http://weread.qq.com/insecure"));
     assert(!weread_client_is_trusted_url("http://i.weread.qq.com/insecure"));
-    assert(!weread_client_is_trusted_url("ftp://weread.qq.com/file"));
+    assert(!weread_client_is_trusted_url("ftp://i.weread.qq.com/file"));
 
     // Reject domain spoofing and suffix trickery
     assert(!weread_client_is_trusted_url("https://attacker-qq.com/steal"));
@@ -139,14 +144,14 @@ static void test_security_header_stripping_and_url_trust(void) {
     assert(!weread_client_is_trusted_url("https://notqq.com/"));
 
     // Remediation: Userinfo host confusion and fragment/backslash injection
-    assert(weread_client_is_trusted_url("https://qq.com:password@attacker.com/") == false);
-    assert(weread_client_is_trusted_url("https://user:pass@weread.qq.com/") == true);
-    assert(weread_client_is_trusted_url("https://attacker.com#weread.qq.com") == false);
-    assert(weread_client_is_trusted_url("https://attacker.com\\weread.qq.com") == false);
+    assert(weread_client_is_trusted_url("https://i.weread.qq.com:password@attacker.com/") == false);
+    assert(weread_client_is_trusted_url("https://user:pass@i.weread.qq.com/") == true);
+    assert(weread_client_is_trusted_url("https://attacker.com#i.weread.qq.com") == false);
+    assert(weread_client_is_trusted_url("https://attacker.com\\i.weread.qq.com") == false);
 
     // Remediation: Case-insensitive untrusted path markers
-    assert(weread_client_is_trusted_url("https://weread.qq.com/Untrusted/data") == false);
-    assert(weread_client_is_trusted_url("https://weread.qq.com/ThirdParty/data") == false);
+    assert(weread_client_is_trusted_url("https://i.weread.qq.com/Untrusted/data") == false);
+    assert(weread_client_is_trusted_url("https://i.weread.qq.com/ThirdParty/data") == false);
 
     // Reject invalid inputs gracefully
     assert(!weread_client_is_trusted_url(NULL));
@@ -215,19 +220,30 @@ static void test_security_header_stripping_and_url_trust(void) {
     assert(strstr(stripped, "accessToken:") != NULL);
     assert(strstr(stripped, "vid:") != NULL);
 
+    // Unauthenticated E-Ink endpoints (/wxticket, /login) -> Strip sensitive headers
+    memset(stripped, 0, sizeof(stripped));
+    weread_client_strip_sensitive_headers("https://i.weread.qq.com/login", raw_headers, stripped, sizeof(stripped));
+    assert(strstr(stripped, "Cookie:") == NULL);
+    assert(strstr(stripped, "accessToken:") == NULL);
+    assert(strstr(stripped, "vid:") == NULL);
+
     printf("  -> Security stripping tests passed.\n");
 }
 
 /* ===========================================================================
- * Group 2: QR Code URL Generation & UID Fetching
+ * Group 2: QR Code URL Generation & 2-Step UID Fetching (/wxticket + qrconnect)
  * =========================================================================== */
 static void test_qr_code_url_generation(void) {
-    printf("[2/8] Testing QR code URL generation and /web/getuid...\n");
+    printf("[2/8] Testing E-Ink 2.1.2 QR generation (/wxticket + /connect/sdk/qrconnect)...\n");
     mock_http_reset();
 
-    mock_http_rule_t *rule = mock_http_add_rule(
-        "/web/getuid", "GET", 200,
-        "{\"data\": {\"uid\": \"mock_session_uid_9988\"}}", ESP_OK
+    mock_http_rule_t *r_ticket = mock_http_add_rule(
+        "/wxticket", "GET", 200,
+        "{\"signature\": \"mock_wx_sig_123\", \"timeStamp\": 1700000000}", ESP_OK
+    );
+    mock_http_rule_t *r_qr = mock_http_add_rule(
+        "/connect/sdk/qrconnect", "GET", 200,
+        "{\"errcode\": 0, \"uuid\": \"mock_session_uid_9988\"}", ESP_OK
     );
 
     char uid[WEREAD_UID_MAX_LEN] = {0};
@@ -236,24 +252,23 @@ static void test_qr_code_url_generation(void) {
     esp_err_t err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
     assert(err == ESP_OK);
     assert(strcmp(uid, "mock_session_uid_9988") == 0);
-    assert(strcmp(qr_url, "https://weread.qq.com/web/confirm?pf=2&uid=mock_session_uid_9988") == 0);
+    assert(strcmp(qr_url, "https://open.weixin.qq.com/connect/confirm?uuid=mock_session_uid_9988") == 0);
 
-    // Verify outbound request headers
-    assert(strstr(rule->recorded_headers, "CLIENT_TYPE: 1") != NULL);
-    assert(strstr(rule->recorded_headers, "X-Is-Serverside: 1") != NULL);
-    assert(strstr(rule->recorded_url, "platform=desktop") != NULL);
+    // Verify E-Ink 2.1.2 headers and zero credentials on /wxticket and WeChat OAuth
+    assert(strstr(r_ticket->recorded_headers, "baseapi: 30") != NULL);
+    assert(strstr(r_ticket->recorded_headers, "appver: 2.1.2.10245900") != NULL);
+    assert(strstr(r_ticket->recorded_headers, "channelId: 900") != NULL);
+    assert(strstr(r_ticket->recorded_headers, "WRBrand/Onyx") != NULL);
+    assert(strstr(r_ticket->recorded_headers, "accessToken:") == NULL);
+    assert(strstr(r_ticket->recorded_headers, "vid:") == NULL);
+    assert(strstr(r_qr->recorded_url, "appid=wxab9b71ad2b90ff34") != NULL);
+    assert(strstr(r_qr->recorded_url, "signature=mock_wx_sig_123") != NULL);
+    assert(strstr(r_qr->recorded_headers, "accessToken:") == NULL);
 
-    // Fallback: top-level uid without "data" object
+    // Error: empty UUID response
     mock_http_reset();
-    mock_http_add_rule("/web/getuid", "GET", 200, "{\"uid\": \"toplevel_uid_7766\"}", ESP_OK);
-    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
-    assert(err == ESP_OK);
-    assert(strcmp(uid, "toplevel_uid_7766") == 0);
-    assert(strcmp(qr_url, "https://weread.qq.com/web/confirm?pf=2&uid=toplevel_uid_7766") == 0);
-
-    // Error: empty UID response
-    mock_http_reset();
-    mock_http_add_rule("/web/getuid", "GET", 200, "{\"data\": {\"uid\": \"\"}}", ESP_OK);
+    mock_http_add_rule("/wxticket", "GET", 200, "{\"signature\": \"s\", \"timeStamp\": 1700000000}", ESP_OK);
+    mock_http_add_rule("/connect/sdk/qrconnect", "GET", 200, "{\"errcode\": 0, \"uuid\": \"\"}", ESP_OK);
     err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
     assert(err != ESP_OK);
 
@@ -261,63 +276,53 @@ static void test_qr_code_url_generation(void) {
 }
 
 /* ===========================================================================
- * Group 3: QR Polling State Machine
+ * Group 3: QR Polling State Machine (GET /connect/l/qrconnect)
  * =========================================================================== */
 static void test_qr_polling_state_machine(void) {
     printf("[3/8] Testing QR polling state machine across all states...\n");
 
     const struct {
+        const char *uid;
         const char *response_json;
         weread_qr_state_t expected_state;
         const char *expected_code;
+        const char *expected_query_substr;
     } cases[] = {
-        {"{\"scan\":0}", WEREAD_QR_STATE_WAITING_SCAN, ""},
-        {"{\"data\":{\"scan\":1}}", WEREAD_QR_STATE_WAITING_CONFIRM, ""},
-        {"{\"scan\":2}", WEREAD_QR_STATE_ERROR, ""},
-        {"{\"data\": {\"logicCode\": \"WAITING_SCAN\"}}", WEREAD_QR_STATE_WAITING_SCAN, ""},
-        {"{\"data\": {\"logicCode\": \"WAITING_CONFIRM\"}}", WEREAD_QR_STATE_WAITING_CONFIRM, ""},
-        {"{\"data\": {\"logicCode\": \"NEED_OTP\"}}", WEREAD_QR_STATE_NEED_OTP, ""},
-        // Confirmed state (real-world WeRead response format)
-        {"{\"skey\": \"sk_123\", \"vid\": 998877, \"code\": \"AUTH_CODE_ALPHA_1\", \"pf\": \"2\"}",
-         WEREAD_QR_STATE_CONFIRMED, "AUTH_CODE_ALPHA_1"},
-        // Confirmed state (alternative logicCode payload)
-        {"{\"data\": {\"logicCode\": \"LOGIN_SUCCESS\", \"code\": \"AUTH_CODE_BETA_2\"}}",
-         WEREAD_QR_STATE_CONFIRMED, "AUTH_CODE_BETA_2"},
-        // Timeouts and Cancellations
-        {"{\"data\": {\"logicCode\": \"LOGIN_TIMEOUT\"}}", WEREAD_QR_STATE_TIMEOUT, ""},
-        {"{\"data\": {\"logicCode\": \"OTP_EXPIRED\"}}", WEREAD_QR_STATE_TIMEOUT, ""},
-        {"{\"data\": {\"logicCode\": \"EXPIRED\"}}", WEREAD_QR_STATE_TIMEOUT, ""},
-        {"{\"data\": {\"logicCode\": \"LOGIN_CANCELLED\"}}", WEREAD_QR_STATE_CANCELLED, ""},
-        {"{\"data\": {\"logicCode\": \"LOGIN_CANCELED\"}}", WEREAD_QR_STATE_CANCELLED, ""},
-        {"{\"data\": {\"logicCode\": \"LOGIN_FAILED\"}}", WEREAD_QR_STATE_ERROR, ""},
-        {"{\"data\": {\"logicCode\": \"LOGIN_FAIL\"}}", WEREAD_QR_STATE_ERROR, ""},
+        {"uid_s1", "{\"wx_errcode\":408}", WEREAD_QR_STATE_WAITING_SCAN, "", "uuid=uid_s1"},
+        {"uid_s1", "{\"wx_errcode\":404}", WEREAD_QR_STATE_WAITING_CONFIRM, "", "last=408"},
+        // After 404 scanned, a subsequent 408 timeout preserves WAITING_CONFIRM and keeps last=404!
+        {"uid_s1", "{\"wx_errcode\":408}", WEREAD_QR_STATE_WAITING_CONFIRM, "", "last=404"},
+        {"uid_s1", "{\"wx_errcode\":405,\"wx_code\":\"AUTH_CODE_ALPHA_1\"}", WEREAD_QR_STATE_CONFIRMED, "AUTH_CODE_ALPHA_1", "last=404"},
+        {"uid_s2", "{\"wx_errcode\":402}", WEREAD_QR_STATE_TIMEOUT, "", "uuid=uid_s2"},
+        {"uid_s3", "{\"wx_errcode\":403}", WEREAD_QR_STATE_CANCELLED, "", "uuid=uid_s3"},
     };
 
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
         mock_http_reset();
         mock_http_rule_t *rule = mock_http_add_rule(
-            "/web/getlogininfo", "POST", 200, cases[i].response_json, ESP_OK
+            "/connect/l/qrconnect", "GET", 200, cases[i].response_json, ESP_OK
         );
 
         weread_qr_state_t state = WEREAD_QR_STATE_IDLE;
         char code[WEREAD_CODE_MAX_LEN] = {0};
-        esp_err_t err = weread_auth_poll_qr_login("mock_uid", &state, code, sizeof(code));
+        esp_err_t err = weread_auth_poll_qr_login(cases[i].uid, &state, code, sizeof(code));
 
         assert(err == ESP_OK);
         assert(state == cases[i].expected_state);
         if (cases[i].expected_code[0] != '\0') {
             assert(strcmp(code, cases[i].expected_code) == 0);
         }
-        assert(strstr(rule->recorded_body, "\"uid\": \"mock_uid\"") != NULL ||
-               strstr(rule->recorded_body, "\"uid\":\"mock_uid\"") != NULL);
+        assert(strstr(rule->recorded_url, cases[i].expected_query_substr) != NULL);
+        assert(strstr(rule->recorded_headers, "accessToken:") == NULL);
+        assert(strstr(rule->recorded_headers, "vid:") == NULL);
     }
 
     // Transport error injection (e.g. timeout)
     mock_http_reset();
-    mock_http_add_rule("/web/getlogininfo", "POST", 0, NULL, ESP_ERR_TIMEOUT);
+    mock_http_add_rule("/connect/l/qrconnect", "GET", 0, NULL, ESP_ERR_TIMEOUT);
     weread_qr_state_t state = WEREAD_QR_STATE_IDLE;
     char code[WEREAD_CODE_MAX_LEN] = {0};
-    esp_err_t err = weread_auth_poll_qr_login("mock_uid", &state, code, sizeof(code));
+    esp_err_t err = weread_auth_poll_qr_login("uid_err", &state, code, sizeof(code));
     assert(err != ESP_OK);
     assert(state == WEREAD_QR_STATE_ERROR);
 
@@ -325,21 +330,21 @@ static void test_qr_polling_state_machine(void) {
 }
 
 /* ===========================================================================
- * Group 4: Initial Device Login Token Exchange (POST /weblogin deviceType=4)
+ * Group 4: Initial Device Login Token Exchange (POST /login deviceType=3 BOOX)
  * =========================================================================== */
 static void test_initial_device_login_token_exchange(void) {
-    printf("[4/8] Testing initial device login token exchange (deviceType=4)...\n");
+    printf("[4/8] Testing initial E-Ink 2.1.2 token exchange (deviceType=3, BOOX)...\n");
     mock_http_reset();
 
-    const char *weblogin_resp =
+    const char *login_resp =
         "{\n"
-        "  \"webLoginVid\": \"88776655\",\n"
+        "  \"vid\": 88776655,\n"
         "  \"accessToken\": \"acc_token_initial_xyz\",\n"
         "  \"refreshToken\": \"ref_token_initial_123\",\n"
         "  \"name\": \"TestKiikoUser\"\n"
         "}";
 
-    mock_http_rule_t *rule = mock_http_add_rule("/weblogin", "POST", 200, weblogin_resp, ESP_OK);
+    mock_http_rule_t *rule = mock_http_add_rule("/login", "POST", 200, login_resp, ESP_OK);
 
     weread_auth_session_t session;
     memset(&session, 0, sizeof(session));
@@ -349,15 +354,20 @@ static void test_initial_device_login_token_exchange(void) {
     assert(strcmp(session.vid, "88776655") == 0);
     assert(strcmp(session.access_token, "acc_token_initial_xyz") == 0);
     assert(strcmp(session.refresh_token, "ref_token_initial_123") == 0);
+    assert(strcmp(session.protocol, WEREAD_EINK_PROTOCOL_TAG) == 0);
+    assert(strncmp(session.device_id, "eink334691225", 13) == 0);
+    assert(strncmp(session.install_id, "eink31", 6) == 0);
     assert(weread_auth_is_authenticated());
 
-    // Verify request payload fields
-    assert(strstr(rule->recorded_headers, "CLIENT_TYPE: 1") != NULL);
-    assert(strstr(rule->recorded_headers, "X-Is-Serverside: 1") != NULL);
-    assert(strstr(rule->recorded_headers, "fingerprint:") != NULL);
-    assert(strstr(rule->recorded_url, "deviceType=4") != NULL);
-    assert(strstr(rule->recorded_body, "\"deviceType\": 4") != NULL ||
-           strstr(rule->recorded_body, "\"deviceType\":4") != NULL);
+    // Verify request headers and signed payload fields
+    assert(strstr(rule->recorded_headers, "baseapi: 30") != NULL);
+    assert(strstr(rule->recorded_headers, "WRBrand/Onyx") != NULL);
+    assert(strstr(rule->recorded_headers, "Cookie:") == NULL);
+    assert(strstr(rule->recorded_headers, "accessToken:") == NULL);
+    assert(strstr(rule->recorded_body, "\"deviceType\":3") != NULL);
+    assert(strstr(rule->recorded_body, "\"deviceName\":\"BOOX\"") != NULL);
+    assert(strstr(rule->recorded_body, "\"installId\":\"eink31") != NULL);
+    assert(strstr(rule->recorded_body, "\"signature\":\"") != NULL);
     assert(strstr(rule->recorded_body, "AUTH_CODE_ALPHA_1") != NULL);
 
     printf("  -> Initial token exchange tests passed.\n");
@@ -408,7 +418,26 @@ static void test_atomic_persistence_boot_load_and_wipe(const char *temp_dir) {
     assert(!weread_auth_is_authenticated()); // In-memory cleared
     assert(weread_auth_get_current_session() == NULL);
 
-    printf("  -> Atomic persistence and wipe tests passed.\n");
+    // Legacy auth.json migration verification: delete ONLY auth.json, keep shelf/cache intact!
+    char shelf_path[512];
+    snprintf(shelf_path, sizeof(shelf_path), "%s/shelf.json", temp_dir);
+    FILE *sf = fopen(shelf_path, "wb");
+    assert(sf != NULL);
+    fputs("{\"synckey\":100,\"books\":[]}", sf);
+    fclose(sf);
+
+    FILE *af = fopen(auth_path, "wb");
+    assert(af != NULL);
+    fputs("{\"vid\":\"88776655\",\"accessToken\":\"legacy_tok\",\"refreshToken\":\"legacy_rt\",\"deviceId\":\"legacy_dev\"}", af);
+    fclose(af);
+
+    memset(&loaded_sess, 0, sizeof(loaded_sess));
+    assert(weread_auth_load_session(&loaded_sess) == ESP_ERR_NOT_FOUND);
+    assert(access(auth_path, F_OK) != 0);
+    assert(access(shelf_path, F_OK) == 0);
+    unlink(shelf_path);
+
+    printf("  -> Atomic persistence, legacy auth migration, and wipe tests passed.\n");
 }
 
 /* ===========================================================================
@@ -471,9 +500,9 @@ static void test_session_renewal_and_single_replay(void) {
         "/shelf/sync", "GET", 200, "{\"errcode\": -2013, \"errmsg\": \"session expired\"}", ESP_OK
     );
 
-    // Rule 2: Renewal request to /weblogin (deviceType=7) returns new tokens
+    // Rule 2: Renewal request to POST /login (deviceType=3) returns new tokens
     mock_http_rule_t *r2 = mock_http_add_rule(
-        "/weblogin", "POST", 401,
+        "/login", "POST", 401,
         "{\"errcode\":-2013,\"accessToken\": \"new_active_token_999\", \"refreshToken\": \"new_refresh_token_888\"}", ESP_OK
     );
 
@@ -499,13 +528,15 @@ static void test_session_renewal_and_single_replay(void) {
     assert(r2->call_count == 1);
     assert(r3->call_count == 1);
 
-    // Verify renewal request parameters
-    assert(strstr(r2->recorded_url, "deviceType=7") != NULL);
-    assert(strstr(r2->recorded_url, "isFromweb=0") != NULL);
-    assert(strstr(r2->recorded_headers, "fingerprint:") != NULL);
+    // Verify renewal request uses E-Ink 2.1.2 POST /login body (no Cookie)
+    assert(strstr(r2->recorded_body, "\"deviceType\":3") != NULL);
+    assert(strstr(r2->recorded_body, "\"refreshToken\":\"valid_refresh_token_002\"") != NULL);
+    assert(strstr(r2->recorded_headers, "Cookie:") == NULL);
+    assert(strstr(r2->recorded_headers, "accessToken:") == NULL);
 
     // Verify replayed request used the new renewed accessToken
     assert(strstr(r3->recorded_headers, "accessToken: new_active_token_999") != NULL);
+    assert(strstr(r3->recorded_headers, "Cookie:") == NULL);
 
     // Verify memory and disk updated with renewed tokens
     const weread_auth_session_t *cur = weread_auth_get_current_session();
@@ -534,7 +565,7 @@ static void test_replay_limit_guard_infinite_loop_prevention(void) {
     mock_http_add_rule("/shelf/sync", "GET", 200, "{\"errcode\": -2013}", ESP_OK);
 
     // Rule 2: Renewal succeeds and issues temporary key
-    mock_http_add_rule("/weblogin", "POST", 200, "{\"accessToken\": \"temp_key\"}", ESP_OK);
+    mock_http_add_rule("/login", "POST", 200, "{\"accessToken\": \"temp_key\"}", ESP_OK);
 
     // Rule 3: Replayed request STILL returns -2013
     mock_http_add_rule("/shelf/sync", "GET", 200, "{\"errcode\": -2013}", ESP_OK);
@@ -562,7 +593,7 @@ static void test_transient_and_untrusted_errors(void) {
     assert(weread_auth_save_session(&s) == ESP_OK && weread_auth_load_session(&s) == ESP_OK);
     mock_http_reset();
     mock_http_add_rule("/shelf/sync", "GET", 200, "{\"errcode\":-2012}", ESP_OK);
-    mock_http_add_rule("/weblogin", "POST", 0, NULL, ESP_ERR_TIMEOUT);
+    mock_http_add_rule("/login", "POST", 0, NULL, ESP_ERR_TIMEOUT);
     char *response = NULL; size_t len = 0; int status = 0;
     assert(weread_client_request("https://i.weread.qq.com/shelf/sync", "GET", NULL, NULL, &response, &len, &status) != ESP_OK);
     assert(weread_auth_is_authenticated() && response && strstr(response, "-2012")); free(response);
@@ -571,15 +602,15 @@ static void test_transient_and_untrusted_errors(void) {
     mock_http_add_rule("/assets", "GET", 200, "{\"errcode\":-2013}", ESP_OK);
     assert(weread_client_request("https://outside.example/assets", "GET", NULL, NULL, &response, &len, &status) == ESP_OK);
     free(response); assert(s_mock_ctx.total_dispatched_requests == 1 && weread_auth_is_authenticated());
-    assert(!weread_client_is_trusted_url("https://qq.com:443evil/path"));
-    assert(!weread_client_is_trusted_url("https://qq.com:999999999999999999999/path"));
-    assert(!weread_client_is_trusted_url("https://qq.com\\@outside.example/path"));
+    assert(!weread_client_is_trusted_url("https://i.weread.qq.com:443evil/path"));
+    assert(!weread_client_is_trusted_url("https://i.weread.qq.com:999999999999999999999/path"));
+    assert(!weread_client_is_trusted_url("https://i.weread.qq.com\\@outside.example/path"));
     mock_http_reset();
-    mock_http_rule_t *rule = mock_http_add_rule("/weblogin", "POST", 200, "{\"accessToken\":\"new-token\"}", ESP_OK);
+    mock_http_rule_t *rule = mock_http_add_rule("/login", "POST", 200, "{\"accessToken\":\"new-token\"}", ESP_OK);
     assert(weread_auth_renew_session(NULL) == ESP_OK);
-    assert(strstr(rule->recorded_url, "refreshToken=rt%2Ba%2Fb%3D"));
-    assert(strstr(rule->recorded_headers, "wr_rt=rt%2Ba%2Fb%3D"));
-    puts("  -> Transient errors, external responses and credential encoding passed.");
+    assert(strstr(rule->recorded_body, "\"refreshToken\":\"rt+a/b=\"") != NULL);
+    assert(strstr(rule->recorded_headers, "Cookie:") == NULL);
+    puts("  -> Transient errors, external responses and credential handling passed.");
 }
 
 static void test_http401_session_classification(void) {
@@ -593,7 +624,7 @@ static void test_http401_session_classification(void) {
         assert(weread_auth_load_session(&session) == ESP_OK);
         mock_http_reset();
         mock_http_add_rule("/shelf/sync", "GET", 401, bodies[i], ESP_OK);
-        mock_http_add_rule("/weblogin", "POST", 200, "{\"accessToken\":\"new-token\"}", ESP_OK);
+        mock_http_add_rule("/login", "POST", 200, "{\"accessToken\":\"new-token\"}", ESP_OK);
         mock_http_add_rule("/shelf/sync", "GET", 401, bodies[i], ESP_OK);
         char *response = NULL; size_t length = 0; int status = 0;
         assert(weread_client_request("https://i.weread.qq.com/shelf/sync", "GET", NULL, NULL,
@@ -614,7 +645,7 @@ static void test_http401_session_classification(void) {
         assert(weread_auth_load_session(&session) == ESP_OK);
         mock_http_reset();
         mock_http_add_rule("/shelf/sync", "GET", 401, "{\"errcode\":-2012}", ESP_OK);
-        mock_http_add_rule("/weblogin", "POST", 401, renewals[i], i == 3 ? ESP_ERR_TIMEOUT : ESP_OK);
+        mock_http_add_rule("/login", "POST", 401, renewals[i], i == 3 ? ESP_ERR_TIMEOUT : ESP_OK);
         char *response = NULL;
         assert(weread_client_request("https://i.weread.qq.com/shelf/sync", "GET", NULL, NULL,
             &response, NULL, NULL) != ESP_OK); free(response);

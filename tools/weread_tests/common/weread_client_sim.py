@@ -13,9 +13,11 @@ Simulates the Kiikoread WeRead client runtime on e-ink devices:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
+import random
 import re
 import sys
 import tarfile
@@ -26,15 +28,21 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-# Add tools directory to path to load AES primitives from weread_mock_server
+# Add tools directory to path to load AES and E-Ink 2.1.2 signing primitives from weread_mock_server
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 try:
-    from weread_mock_server import _aes128_expand_key, _AES_INV_SBOX, _gf_mul
+    from weread_mock_server import (
+        _aes128_expand_key,
+        _AES_INV_SBOX,
+        _gf_mul,
+        eink_login_signature,
+        eink_sign,
+    )
 except ImportError:
-    raise RuntimeError(f"Failed to import AES primitives from weread_mock_server at {TOOLS_DIR}")
+    raise RuntimeError(f"Failed to import primitives from weread_mock_server at {TOOLS_DIR}")
 
 
 # ---------------------------------------------------------------------------
@@ -296,20 +304,26 @@ class WereadClient:
             return err.code, dict(err.headers), err.read()
 
     def strip_sensitive_headers_if_untrusted(self, url: str, headers: dict) -> dict:
-        """Strip Cookie, Authorization, accessToken, vid if target is untrusted or non-https non-qq."""
+        """Strip Cookie, Authorization, accessToken, vid if target is untrusted, OAuth, or unauthenticated E-Ink."""
         parsed = urllib.parse.urlparse(url)
         path = parsed.path
         host = parsed.netloc.split(":")[0].lower()
 
-        # Check if trusted domain
+        is_oauth_or_unauth = (
+            path.startswith("/connect/sdk/qrconnect")
+            or path.startswith("/connect/l/qrconnect")
+            or path.startswith("/wxticket")
+            or path.startswith("/login")
+        )
         is_trusted = (
-            host == "127.0.0.1" and not (path.startswith("/thirdparty") or path.startswith("/untrusted"))
+            host in ("127.0.0.1", "localhost")
+            and not (path.startswith("/thirdparty") or path.startswith("/untrusted") or path.startswith("/mock/cover-"))
         ) or (
-            host == "weread.qq.com" or host.endswith(".weread.qq.com") or host.endswith(".qq.com")
+            host in ("i.weread.qq.com", "res.weread.qq.com")
         )
 
         clean_headers = headers.copy()
-        if not is_trusted or path.startswith("/thirdparty") or path.startswith("/untrusted"):
+        if not is_trusted or is_oauth_or_unauth or path.startswith("/thirdparty") or path.startswith("/untrusted"):
             sensitive_keys = ["cookie", "authorization", "accesstoken", "vid"]
             for k in list(clean_headers.keys()):
                 if k.lower() in sensitive_keys:
@@ -324,40 +338,50 @@ class WereadClient:
         headers: dict | None = None,
         auto_renew: bool = True,
     ) -> tuple[int, dict, bytes]:
-        """Authenticated request with automatic -2013 renewal and single replay."""
+        """Authenticated E-Ink 2.1.2 request with automatic renewal and single replay."""
         full_url = f"{self.base_url}{path}" if not path.startswith("http") else path
         hdrs = headers.copy() if headers else {}
 
-        # Attach auth headers if stored and target is trusted
+        # Attach E-Ink 2.1.2 client headers
+        hdrs.setdefault("baseapi", "30")
+        hdrs.setdefault("appver", "2.1.2.10245900")
+        hdrs.setdefault("basever", "2.1.2.10245900")
+        hdrs.setdefault("osver", "11")
+        hdrs.setdefault("channelId", "900")
+        hdrs.setdefault("User-Agent", "WeRead/2.1.2 WRBrand/Onyx wr_eink Dalvik/2.1.0 (Linux; U; Android 11; BOOX Build/onyx)")
+
+        # Attach auth headers if stored and target is trusted (never Cookie)
         auth = self.storage.load_auth()
         if auth:
             if "accessToken" in auth:
                 hdrs.setdefault("accessToken", auth["accessToken"])
             if "vid" in auth:
                 hdrs.setdefault("vid", str(auth["vid"]))
-            if "skey" in auth:
-                hdrs.setdefault("Cookie", f"wr_vid={auth.get('vid')}; wr_skey={auth.get('skey')}")
 
         # Enforce sensitive header stripping
         hdrs = self.strip_sensitive_headers_if_untrusted(full_url, hdrs)
 
         status, resp_headers, resp_body = self._raw_request(method, full_url, body, hdrs)
 
-        # Check for -2013 / -2012 token expiration
-        if auto_renew and status in (401, 400, 200):
+        # Check for -2011 / -2012 / -2013 / -2041 or 401 token expiration
+        should_renew = False
+        if auto_renew and status == 401:
+            should_renew = True
+        elif auto_renew and status in (400, 200):
             try:
                 data = json.loads(resp_body.decode("utf-8"))
-                if isinstance(data, dict) and data.get("errcode") in (-2013, -2012):
-                    renewed = self.renew_session()
-                    if renewed:
-                        self.last_renewal_count += 1
-                        # Single replay with renewed tokens
-                        auth = self.storage.load_auth()
-                        hdrs["accessToken"] = auth.get("accessToken", "")
-                        hdrs = self.strip_sensitive_headers_if_untrusted(full_url, hdrs)
-                        status, resp_headers, resp_body = self._raw_request(method, full_url, body, hdrs)
+                if isinstance(data, dict) and data.get("errcode") in (-2011, -2012, -2013, -2041):
+                    should_renew = True
             except Exception:
                 pass
+        if should_renew:
+            renewed = self.renew_session()
+            if renewed:
+                self.last_renewal_count += 1
+                auth = self.storage.load_auth()
+                hdrs["accessToken"] = auth.get("accessToken", "")
+                hdrs = self.strip_sensitive_headers_if_untrusted(full_url, hdrs)
+                status, resp_headers, resp_body = self._raw_request(method, full_url, body, hdrs)
 
         return status, resp_headers, resp_body
 
@@ -378,38 +402,70 @@ class WereadClient:
         data = json.loads(body.decode("utf-8"))
         return data.get("violations", [])
 
-    # Auth routines
+    # Auth routines (E-Ink 2.1.2 BOOX)
     def login_qr_get_uid(self) -> tuple[str, str]:
-        status, _, body = self.request("GET", "/web/getuid?platform=desktop", auto_renew=False)
+        status, _, body = self.request("GET", "/wxticket?nonceStr=weread", auto_renew=False)
+        assert status == 200
+        ticket = json.loads(body.decode("utf-8"))
+        sig = urllib.parse.quote(str(ticket["signature"]), safe="")
+        ts = urllib.parse.quote(str(ticket["timeStamp"]), safe="")
+        scope = urllib.parse.quote("snsapi_userinfo,snsapi_timeline,snsapi_friend", safe="")
+        qpath = f"/connect/sdk/qrconnect?appid=wxab9b71ad2b90ff34&noncestr=weread&timestamp={ts}&scope={scope}&signature={sig}"
+        status, _, body = self.request("GET", qpath, auto_renew=False)
         assert status == 200
         data = json.loads(body.decode("utf-8"))
-        uid = data["data"]["uid"]
-        qr_url = f"https://weread.qq.com/web/confirm?pf=2&uid={uid}"
+        uid = data["uuid"]
+        qr_url = f"https://open.weixin.qq.com/connect/confirm?uuid={urllib.parse.quote(uid, safe='')}"
+        self._qr_last = None
         return uid, qr_url
 
     def login_qr_poll(self, uid: str) -> dict:
-        status, _, body = self.request("POST", "/web/getlogininfo?platform=desktop", body={"uid": uid}, auto_renew=False)
+        enc_uid = urllib.parse.quote(uid, safe="")
+        q = f"/connect/l/qrconnect?f=json&uuid={enc_uid}"
+        if getattr(self, "_qr_last", None):
+            q += f"&last={self._qr_last}"
+        status, _, body = self.request("GET", q, auto_renew=False)
         assert status == 200
-        return json.loads(body.decode("utf-8"))
+        res = json.loads(body.decode("utf-8"))
+        code = res.get("wx_errcode")
+        if code in (404, 408) and not (code == 408 and getattr(self, "_qr_last", None) == 404):
+            self._qr_last = code
+        return res
 
-    def login_device_exchange(self, vid: str, skey: str, code: str, device_id: str = "eink-dev-1", device_name: str = "KiikoReader") -> dict:
+    def login_device_exchange(
+        self,
+        code: str,
+        device_id: str = "eink3346912250000000000000000001",
+        install_id: str = "eink3100000000000000000000000001",
+        device_name: str = "BOOX",
+    ) -> dict:
+        ts_ms = int(time.time()) * 1000
+        rnd = random.randint(1, 999)
+        sig = eink_login_signature(ts_ms, device_id, rnd)
         payload = {
-            "vid": vid,
-            "skey": skey,
-            "code": code,
             "deviceId": device_id,
-            "deviceType": 4,
             "deviceName": device_name,
+            "deviceType": 3,
+            "timestamp": ts_ms,
+            "random": rnd,
+            "trackId": "",
+            "signature": sig,
+            "code": code,
+            "appFirstInstall": 1,
+            "installId": install_id,
+            "isAutoLogout": 0,
+            "isFromQrcode": 1,
         }
-        status, _, body = self.request("POST", "/weblogin?platform=desktop&deviceType=4", body=payload, auto_renew=False)
+        status, _, body = self.request("POST", "/login", body=payload, auto_renew=False)
         assert status == 200
         tokens = json.loads(body.decode("utf-8"))
         auth_record = {
-            "vid": vid,
-            "skey": skey,
+            "protocol": "eink212",
+            "vid": str(tokens.get("vid", "")),
             "accessToken": tokens.get("accessToken"),
             "refreshToken": tokens.get("refreshToken"),
             "deviceId": device_id,
+            "installId": install_id,
             "deviceName": device_name,
             "updatedAt": int(time.time()),
         }
@@ -421,19 +477,30 @@ class WereadClient:
         if not auth or "refreshToken" not in auth:
             return False
 
+        dev_id = auth.get("deviceId", "eink3346912250000000000000000001")
+        ts_ms = int(time.time()) * 1000
+        rnd = random.randint(1, 999)
+        sig = eink_login_signature(ts_ms, dev_id, rnd)
         renew_body = {
-            "vid": str(auth.get("vid")),
+            "deviceId": dev_id,
+            "deviceName": auth.get("deviceName", "BOOX"),
+            "deviceType": 3,
+            "timestamp": ts_ms,
+            "random": rnd,
+            "trackId": "",
+            "signature": sig,
             "refreshToken": auth["refreshToken"],
-            "deviceId": auth.get("deviceId", "eink-dev-1"),
-            "deviceType": 7,
-            "isFromweb": 0,
+            "inBackground": 0,
+            "kickType": 1,
+            "refCgi": "",
         }
-        status, _, body = self._raw_request("POST", f"{self.base_url}/weblogin?deviceType=7", body=renew_body)
+        status, _, body = self.request("POST", "/login", body=renew_body, auto_renew=False)
         if status != 200:
             return False
 
         renewed = json.loads(body.decode("utf-8"))
         if "accessToken" in renewed:
+            auth["protocol"] = "eink212"
             auth["accessToken"] = renewed["accessToken"]
             if "refreshToken" in renewed and renewed["refreshToken"]:
                 auth["refreshToken"] = renewed["refreshToken"]
@@ -468,10 +535,13 @@ class WereadClient:
         return shelf_data
 
     def sync_book_details(self, book_ids: list[str]) -> list[dict]:
-        status, _, body = self.request("POST", "/shelf/syncbook", body={"bookIds": book_ids, "albumIds": []})
-        assert status == 200
-        data = json.loads(body.decode("utf-8"))
-        return data.get("books", [])
+        out = []
+        for bid in book_ids:
+            enc = urllib.parse.quote(bid, safe="")
+            status, _, body = self.request("GET", f"/book/info?bookId={enc}&myzy=1")
+            if status == 200:
+                out.append(json.loads(body.decode("utf-8")))
+        return out
 
     def upgrade_cover_url(self, cover_url: str) -> str:
         """Upgrade /s_ to /t6_ high resolution cover."""
@@ -655,16 +725,66 @@ class WereadClient:
 
     def sync_progress_to_cloud(self, book_id: str) -> bool:
         local_prog = self.storage.load_local_progress(book_id)
-        if not local_prog or not self.wifi_enabled:
+        auth = self.storage.load_auth()
+        if not local_prog or not auth or not self.wifi_enabled:
             return False
+
+        f_status, _, f_body = self.request("GET", "/feature?synckey=0")
+        guest_token = "5ecdcfd7f"
+        if f_status == 200:
+            try:
+                f_json = json.loads(f_body.decode("utf-8"))
+                gt = (f_json.get("feature") or {}).get("guest_token")
+                if gt:
+                    guest_token = gt
+            except Exception:
+                pass
+
+        now = int(time.time())
+        rnd = random.randint(1, 999)
+        vid = str(auth.get("vid", ""))
+        dev_id = auth.get("deviceId", "eink3346912250000000000000000001")
+        inst_id = auth.get("installId", "eink3100000000000000000000000001")
+        rt = int(local_prog.get("readingTime", 0) or 0)
+        tz = "+08:00"
+        hours = []
+        if rt > 0:
+            hour = now - (now % 3600)
+            hours.append({"startOfHour": hour, "timeZone": tz, "readingTime": rt, "ttsTime": 0})
+        parts = [vid, dev_id, dev_id, book_id, "0", tz, str(rt), "0"]
+        for h in hours:
+            parts.append(f"{h['startOfHour']}_{h['timeZone']}_{h['readingTime']}_{h['ttsTime']}")
+        sig = eink_sign([guest_token, str(rnd), str(now), "_".join(parts)])
 
         payload = {
             "bookId": book_id,
+            "bookVersion": local_prog.get("bookVersion", 100),
+            "hours": hours,
+            "deviceId": dev_id,
+            "installId": inst_id,
+            "appId": dev_id,
             "chapterUid": local_prog.get("chapterUid", 1),
             "chapterIdx": local_prog.get("chapterIdx", 1),
+            "chapterOffset": local_prog.get("chapterOffset", 0),
             "progress": local_prog.get("progress", 0),
-            "readingTime": local_prog.get("readingTime", 0),
-            "updateTime": local_prog.get("updateTime", int(time.time())),
+            "summary": local_prog.get("summary", ""),
+            "readingTime": rt,
+            "ttsTime": 0,
+            "lectureTime": 0,
+            "lectureTextTime": 0,
+            "novalTime": 0,
+            "autoTime": 0,
+            "isLecture": 0,
+            "risk": 0,
+            "reviewId": "",
+            "voiceType": -1,
+            "chapterProgress": 0,
+            "wordCount": 0,
+            "isStoryFeed": 0,
+            "timestamp": now,
+            "random": rnd,
+            "recordCreateTimeZone": tz,
+            "signature": sig,
         }
         status, _, body = self.request("POST", "/book/read", body=payload)
         if status == 200:

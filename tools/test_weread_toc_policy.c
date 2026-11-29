@@ -19,10 +19,16 @@ static time_t wall=1800000000;
 static unsigned remote_version=100,toc_version=100,toc_requests;
 time_t toc_test_time(time_t *out){if(out)*out=wall;return wall;}
 static esp_err_t request(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){
-    (void)method;(void)headers;(void)body;(void)ctx;char text[1024];*status=200;
+    (void)method;(void)headers;(void)ctx;char text[1024];*status=200;
     if(strstr(url,"/book/chapterInfos")){
         ++toc_requests;
-        snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":1,\"clearAll\":1,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"one\"}]}]}",toc_version);
+        assert(body && strstr(body,"\"maxfreeIdx\":[0]"));
+        if(toc_requests==1){
+            // Exercise omitted clearAll on key=0 + nested book.version + chapter tar storage
+            snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":1,\"book\":{\"version\":%u},\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"one\",\"tar\":\"https://res.weread.qq.com/res/ch1.tar\"}]}]}",toc_version);
+        }else{
+            snprintf(text,sizeof(text),"{\"data\":[{\"bookId\":\"policy_book\",\"synckey\":1,\"clearAll\":1,\"bookVersion\":%u,\"updated\":[{\"chapterUid\":1,\"chapterIdx\":1,\"title\":\"one\"}]}]}",toc_version);
+        }
     }else snprintf(text,sizeof(text),"{\"synckey\":1,\"books\":[{\"bookId\":\"policy_book\",\"title\":\"fixture\",\"format\":\"epub\",\"bookVersion\":%u}]}",remote_version);
     *out=strdup(text);assert(*out);*len=strlen(text);return ESP_OK;
 }
@@ -38,6 +44,9 @@ static void stamp(time_t checked){
 int main(int argc,char **argv){
     assert(argc==2&&weread_auth_init(argv[1])==ESP_OK);account("123");weread_client_set_transport(request,NULL);
     assert(weread_shelf_sync(true)==ESP_OK&&weread_toc_sync("policy_book")==ESP_OK&&toc_requests==1);
+    char tar_url[256]="";
+    assert(weread_toc_chapter_tar("policy_book",1,tar_url,sizeof(tar_url))&&!strcmp(tar_url,"https://res.weread.qq.com/res/ch1.tar"));
+    assert(!weread_toc_chapter_tar("policy_book",2,tar_url,sizeof(tar_url)));
     weread_toc_t toc={0};wall+=30*86400;unsigned before=toc_requests;
     assert(weread_toc_prepare("policy_book",false,100,&toc)==ESP_OK&&toc_requests==before&&toc.checked_at==1800000000);weread_toc_free(&toc);
     stamp(0);assert(weread_toc_prepare("policy_book",false,100,&toc)==ESP_OK&&toc_requests==before);weread_toc_free(&toc);

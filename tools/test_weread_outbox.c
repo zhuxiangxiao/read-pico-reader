@@ -15,7 +15,7 @@
 
 static const char *id="outbox_book";
 static weread_progress_t cloud={.chapter_uid=1,.chapter_index=1,.chapter_offset=10,.progress=10,.book_version=100};
-static unsigned writes,reads,fail_write,write_count;
+static unsigned writes,time_writes,reads,fail_write,write_count;
 static bool armed,network_fail,empty_ack,cancelled,cloud_incomplete;
 static bool cancel_query(void *unused){(void)unused;return cancelled;}
 static unsigned block_stage,entered;
@@ -43,20 +43,27 @@ static esp_err_t transport(const char *url,const char *method,const char *header
     (void)method;(void)headers;(void)ctx;*status=200;
     if(network_fail)return ESP_ERR_TIMEOUT;
     char response[512];
-    if(strstr(url,"/shelf/syncbook")){
+    if(strstr(url,"/book/info")){
         ++reads;
-        snprintf(response,sizeof(response),"{\"books\":[{\"bookId\":\"%s\",\"bookVersion\":%u}],\"bookProgress\":[{\"bookId\":\"%s\",\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":%u,\"progress\":%u}]}",id,cloud.book_version,id,cloud.chapter_uid,cloud.chapter_index,cloud.chapter_offset,cloud.progress);
-        if(cloud_incomplete)snprintf(response,sizeof(response),"{\"books\":[{\"bookId\":\"%s\",\"bookVersion\":100}],\"bookProgress\":[]}",id);
+        snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"bookVersion\":%u}",id,cloud.book_version);
         block(1);
     }else if(strstr(url,"/book/getProgress")){
-        assert(cloud_incomplete);snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{}}",id);
+        if(cloud_incomplete)snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{}}",id);
+        else snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":%u,\"progress\":%u}}",id,cloud.chapter_uid,cloud.chapter_index,cloud.chapter_offset,cloud.progress);
+    }else if(strstr(url,"/feature")){
+        snprintf(response,sizeof(response),"{\"feature\":{\"guest_token\":\"outbox_gt\"}}");
+    }else if(strstr(url,"/config")){
+        snprintf(response,sizeof(response),"{\"token\":\"outbox_ct\"}");
     }else{
-        assert(strstr(url,"/book/read"));++writes;
+        assert(strstr(url,"/book/read")||strstr(url,"/book/batchUploadProgress"));
         cJSON *o=cJSON_Parse(body);assert(o);
-        assert(!cJSON_HasObjectItem(o,"sync")&&!cJSON_HasObjectItem(o,"dirty")&&!cJSON_HasObjectItem(o,"positionPending"));
-        uint32_t offset=(uint32_t)cJSON_GetObjectItemCaseSensitive(o,"chapterOffset")->valuedouble;
+        cJSON *entry=cJSON_GetObjectItemCaseSensitive(o,"books")?cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(o,"books"),0):o;
+        assert(!cJSON_HasObjectItem(entry,"sync")&&!cJSON_HasObjectItem(entry,"dirty")&&!cJSON_HasObjectItem(entry,"positionPending"));
+        cJSON *off=cJSON_GetObjectItemCaseSensitive(entry,"chapterOffset");
+        bool has_off=cJSON_IsNumber(off);uint32_t offset=has_off?(uint32_t)off->valuedouble:0;
+        if(has_off)++writes;else ++time_writes;
         cJSON_Delete(o);block(2);
-        if(!empty_ack)cloud.chapter_offset=offset;
+        if(!empty_ack&&has_off)cloud.chapter_offset=offset;
         snprintf(response,sizeof(response),"%s",empty_ack?"{}":"{\"succ\":true}");
     }
     *out=strdup(response);assert(*out);*len=strlen(*out);return ESP_OK;
@@ -121,7 +128,7 @@ int main(int argc,char **argv){
         cancelled=false;assert(weread_progress_outbox_report(id,90001,1700000201,&p)==ESP_OK&&!p.dirty);
     }else if(!strcmp(argv[2],"conflict")){
         cloud.chapter_offset=50;assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK);
-        assert(!writes&&!p.sync_conflict&&!p.dirty&&p.chapter_offset==50);
+        assert(!writes&&time_writes==1&&!p.sync_conflict&&!p.dirty&&p.chapter_offset==50);
         assert(weread_progress_note(id,1,1,80,35,5,1,"local ahead",1700000250)==ESP_OK);
         cloud.chapter_offset=40;
         assert(weread_progress_outbox_report(id,90001,1700000251,&p)==ESP_OK&&!p.dirty&&!p.sync_conflict&&writes==1);
@@ -149,13 +156,13 @@ int main(int argc,char **argv){
     }else if(!strcmp(argv[2],"ack-write")){
         armed=true;fail_write=1;assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_FAIL&&p.dirty);
         assert(weread_progress_load(id,&p)==ESP_OK&&p.dirty&&p.reading_time==5);
-        armed=false;assert(weread_progress_outbox_report(id,90001,1700000201,&p)==ESP_OK&&!p.dirty&&writes==2);
+        armed=false;assert(weread_progress_outbox_report(id,90001,1700000201,&p)==ESP_OK&&!p.dirty&&(writes+time_writes)==2);
     }else if(!strcmp(argv[2],"local-write")){
         armed=true;fail_write=1;weread_progress_t delta={.chapter_uid=1,.chapter_index=1,.chapter_offset=30,.progress=30};bool noted=true;
         assert(weread_progress_store(id,&delta,true,1700000200,&noted)==ESP_FAIL&&!noted&&!writes);
         assert(weread_progress_load(id,&p)==ESP_OK&&p.chapter_offset==20&&p.dirty);
     }else if(!strncmp(argv[2],"oom-",4)){
-        char path[512];assert(wr_cache_path(id,"progress.json",path,sizeof(path))==ESP_OK);uint64_t before=file_hash(path);
+        char path[512];assert(wr_cache_path(id,"P/progress.json",path,sizeof(path))==ESP_OK);uint64_t before=file_hash(path);
         login(argv[1],"999","second-account");oom_after=(int)strtol(argv[2]+4,NULL,10);
         cJSON_Hooks hooks={.malloc_fn=fault_allocate,.free_fn=free};cJSON_InitHooks(&hooks);
         esp_err_t stored=weread_progress_select(id,&cloud,true);cJSON_InitHooks(NULL);
@@ -180,9 +187,9 @@ int main(int argc,char **argv){
         login(argv[1],"999","second-account");assert(weread_progress_select(id,&cloud,true)==ESP_OK);
         login(argv[1],"123","access-fixture");move(30,2);
         char path[512],archive_a[512],archive_b[512],previous[600];
-        assert(wr_cache_path(id,"progress.json",path,sizeof(path))==ESP_OK&&
-            wr_cache_path(id,"progress.json.123",archive_a,sizeof(archive_a))==ESP_OK&&
-            wr_cache_path(id,"progress.json.999",archive_b,sizeof(archive_b))==ESP_OK);
+        assert(wr_cache_path(id,"P/progress.json",path,sizeof(path))==ESP_OK&&
+            wr_cache_path(id,"P/progress.json.123",archive_a,sizeof(archive_a))==ESP_OK&&
+            wr_cache_path(id,"P/progress.json.999",archive_b,sizeof(archive_b))==ESP_OK);
         cJSON *o=NULL;assert(wr_read_json_primary(path,&o)==ESP_OK);
         if(!strcmp(argv[2],"corrupt-json")||!strcmp(argv[2],"corrupt-previous")||!strcmp(argv[2],"corrupt-missing")){
             if(!strcmp(argv[2],"corrupt-json")){cJSON_Delete(o);o=NULL;assert(wr_read_json(archive_b,&o)==ESP_OK);}
@@ -211,7 +218,7 @@ int main(int argc,char **argv){
         }else {weread_progress_t zero={0};assert(weread_progress_load(id,&p)!=ESP_OK&&!memcmp(&p,&zero,sizeof(p)));}
     }else if(!strcmp(argv[2],"unsafe-owner")){
         char path[512];cJSON *stored=NULL;
-        assert(wr_cache_path(id,"progress.json",path,sizeof(path))==ESP_OK&&wr_read_json(path,&stored)==ESP_OK);
+        assert(wr_cache_path(id,"P/progress.json",path,sizeof(path))==ESP_OK&&wr_read_json(path,&stored)==ESP_OK);
         cJSON_DeleteItemFromObject(stored,"vid");assert(cJSON_AddStringToObject(stored,"vid","../../outside"));
         assert(wr_write_json(path,stored)==ESP_OK);cJSON_Delete(stored);
         login(argv[1],"999","second-account");

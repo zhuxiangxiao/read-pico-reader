@@ -115,8 +115,8 @@ static void *run(void *unused){
         assert(weread_auth_poll_qr_login(uid,&state,code,sizeof(code))==ESP_OK&&state==WEREAD_QR_STATE_WAITING_SCAN);
         assert(weread_auth_poll_qr_login(uid,&state,code,sizeof(code))==ESP_OK&&state==WEREAD_QR_STATE_CONFIRMED&&!strcmp(code,"confirmed-code"));
         weread_auth_session_t session;result=weread_auth_exchange_code(code,&session);
-        assert(result==ESP_OK&&!strcmp(session.vid,"456")&&!strcmp(session.access_token,"cookie-token")&&!strcmp(session.refresh_token,"cookie-refresh"));
-        assert(weread_auth_load_session(&session)==ESP_OK&&!strcmp(session.access_token,"cookie-token"));return NULL;
+        assert(result==ESP_OK&&!strcmp(session.vid,"456")&&!strcmp(session.access_token,"eink-token")&&!strcmp(session.refresh_token,"eink-refresh"));
+        assert(weread_auth_load_session(&session)==ESP_OK&&!strcmp(session.access_token,"eink-token"));return NULL;
     }
     if(mode==5||mode==6||mode==16){
         FILE *file=tmpfile();assert(file);weread_download_info_t info={0};

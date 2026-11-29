@@ -225,6 +225,7 @@ extern const app_desc_t app_device_settings;
 #include "read_pico_transfer.h"
 #include "read_pico_search.h"
 #include "settings.h"
+#include "kiiko_board_config.h"
 #include "book/book_reader_input.h"
 #include "ttf_font.h"
 #include "ui_kit.h"
@@ -614,6 +615,16 @@ static book_layout_draw_cursor_t s_prep_cursor;
 static uint32_t s_next_generation;
 static uint8_t* s_next_fb;
 static int s_next_page = -1, s_prep_page = -1;
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+static uint8_t *s_prev_fb;
+static int s_prev_page = -1, s_prev_prep_page = -1;
+static uint32_t s_prev_generation, s_prev_style_hash;
+static book_layout_draw_cursor_t s_prev_cursor;
+static int s_fb_clean_page = -1;
+static uint32_t s_fb_clean_gen, s_fb_clean_style;
+static bool s_next_promoted;
+static uint32_t s_next_promoted_style;
+#endif
 
 #define s_toolbar (s_reader_panel != READER_PANEL_NONE)
 
@@ -4232,7 +4243,7 @@ static void draw_reader(uint8_t *fb,size_t page) {
 // 预绘只在同步推屏期间借用字体；结束前逐行停止并交还，输入回调不等待整页预绘。
 // Prefetch borrows fonts only during synchronous output; stop between rows before returning, never joining a whole page for input.
 #define BOOK_PREP_RESERVE (1024u * 1024u)
-#define BOOK_PREP_IDLE_US 4000
+#define BOOK_PREP_IDLE_US 8000
 static int reader_prefetch_step(void) {
     if(!s_next_fb||s_prep_page<0)return -1;
     if(!s_prep_cursor.generation)memset(s_next_fb,0xff,fb_bytes());
@@ -4298,15 +4309,176 @@ static void reader_prefetch_idle(app_ctx_t *ctx) {
     if(s_view!=READING||!s_text||s_toolbar||s_clear_confirm||s_reader_panel!=READER_PANEL_NONE||
        ctx->consumed||ctx->request_app||ctx->request_menu||ctx->request_return||
        (ctx->touch&&ctx->touch->touched)||s_prep_page!=(int)s_page+1)return;
+#if defined(ESP_PLATFORM)
+    if(book_path_is_weread(s_path)&&weread_runtime_busy())return;
+#endif
     if(app_settings_book_background_path()[0]||book_layout_page_image_count(s_page)||
        book_layout_page_image_count(s_page+1)||s_page+1>=book_layout_page_count())return;
     if(s_next_page==s_prep_page&&s_next_generation==book_layout_generation())return;
     if(!reader_prefetch_buffer())return;
     const int64_t deadline=esp_timer_get_time()+BOOK_PREP_IDLE_US;
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) =
+        book_path_is_weread(s_path) ? wr_fg_io_enter() : false;
+#endif
     for(unsigned row=0;row<8;++row){
         if(reader_prefetch_step()!=0||esp_timer_get_time()>=deadline)break;
     }
 }
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+static uint32_t reader_prev_style_hash(void) {
+    uint32_t h = 2166136261u;
+    const uint32_t vals[] = {
+        (uint32_t)(s_reader_fullscreen ? 1u : 0u),
+        (uint32_t)(app_settings_reader_immersive() ? 1u : 0u),
+        (uint32_t)(app_settings_book_vertical() ? 1u : 0u),
+        (uint32_t)(app_settings_book_reading_line() ? 1u : 0u),
+        (uint32_t)(app_settings_book_reading_line_full() ? 1u : 0u),
+        (uint32_t)app_settings_book_reading_line_offset(),
+        (uint32_t)s_chapter_lead_height,
+        (uint32_t)s_chapter_lead_width,
+        (uint32_t)s_chapter_lead_skip,
+    };
+    for (size_t i = 0; i < sizeof(vals) / sizeof(*vals); ++i) {
+        h ^= vals[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+static bool reader_prev_can_cache_page(size_t page) {
+    return s_view == READING && s_text && page < book_layout_page_count() &&
+           !app_settings_book_background_path()[0] && !book_layout_page_image_count(page);
+}
+static bool reader_prev_frame_is_clean(void) {
+    return !s_toolbar && !s_clear_confirm && s_reader_panel == READER_PANEL_NONE &&
+           !s_reader_notice[0] && !reader_chapter_undo_visible() && s_footnote_note < 0 && !s_zoom_active;
+}
+static void reader_prev_record_clean_fb(size_t page) {
+    if (reader_prev_can_cache_page(page) && reader_prev_frame_is_clean()) {
+        s_fb_clean_page = (int)page;
+        s_fb_clean_gen = book_layout_generation();
+        s_fb_clean_style = reader_prev_style_hash();
+    } else {
+        s_fb_clean_page = -1;
+    }
+}
+static void reader_prev_invalidate(void) {
+    s_prev_page = -1;
+    s_prev_prep_page = -1;
+    s_prev_generation = 0;
+    s_prev_style_hash = 0;
+    memset(&s_prev_cursor, 0, sizeof(s_prev_cursor));
+    s_fb_clean_page = -1;
+    s_next_promoted = false;
+}
+static void reader_prev_release(void) {
+    reader_prev_invalidate();
+    free(s_prev_fb);
+    s_prev_fb = NULL;
+}
+static bool reader_prev_buffer(void) {
+    if (s_prev_fb) return true;
+    const size_t need = fb_bytes();
+    const size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (free_psram < need + (size_t)KIIKO_BOARD_CACHE_PSRAM_RESERVE_KB * 1024u) return false;
+    if (largest_block < need + (size_t)KIIKO_BOARD_CACHE_BLOCK_RESERVE_KB * 1024u) return false;
+    s_prev_fb = heap_caps_aligned_alloc(16, need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return s_prev_fb != NULL;
+}
+static void reader_prev_snapshot(const uint8_t *fb, size_t page) {
+    const uint32_t gen = book_layout_generation();
+    const uint32_t style = reader_prev_style_hash();
+    if (!fb || s_fb_clean_page != (int)page || s_fb_clean_gen != gen || s_fb_clean_style != style ||
+        !reader_prev_can_cache_page(page)) return;
+    if (!reader_prev_buffer()) return;
+    memcpy(s_prev_fb, fb, fb_bytes());
+    s_prev_page = (int)page;
+    s_prev_prep_page = -1;
+    s_prev_generation = gen;
+    s_prev_style_hash = style;
+    memset(&s_prev_cursor, 0, sizeof(s_prev_cursor));
+}
+static void reader_prev_promote_to_next(const uint8_t *fb, size_t page) {
+    const uint32_t gen = book_layout_generation();
+    const uint32_t style = reader_prev_style_hash();
+    if (!s_next_fb || !fb || s_fb_clean_page != (int)page || s_fb_clean_gen != gen || s_fb_clean_style != style ||
+        !reader_prev_can_cache_page(page)) return;
+    invalidate_prep();
+    memcpy(s_next_fb, fb, fb_bytes());
+    s_next_page = (int)page;
+    s_next_generation = gen;
+    s_next_promoted = true;
+    s_next_promoted_style = style;
+}
+static int reader_prev_prefetch_step(void) {
+    if (!s_prev_fb || s_prev_prep_page < 0) return -1;
+    if (!s_prev_cursor.generation) memset(s_prev_fb, 0xff, fb_bytes());
+    int result = book_layout_draw_slice(s_prev_fb, (size_t)s_prev_prep_page, body_rect(), s_px, &s_prev_cursor);
+    if (result < 0) {
+        s_prev_page = -1;
+        s_prev_prep_page = -1;
+        s_prev_generation = 0;
+        s_prev_style_hash = 0;
+        memset(&s_prev_cursor, 0, sizeof(s_prev_cursor));
+    } else if (result > 0) {
+        s_prev_page = s_prev_prep_page;
+        s_prev_prep_page = -1;
+        s_prev_generation = book_layout_generation();
+    }
+    return result;
+}
+static bool reader_prev_prefetch_resume(size_t page) {
+    if (!s_prev_fb || s_prev_prep_page != (int)page || !s_prev_cursor.started ||
+        s_prev_cursor.generation != book_layout_generation() ||
+        s_prev_style_hash != reader_prev_style_hash()) return false;
+    while (reader_prev_prefetch_step() == 0) {}
+    return s_prev_page == (int)page && s_prev_generation == book_layout_generation() &&
+           s_prev_style_hash == reader_prev_style_hash();
+}
+static bool reader_prev_take(uint8_t *fb, size_t page) {
+    if (!reader_prev_can_cache_page(page) || s_zoom_active || !s_prev_fb) return false;
+    const uint32_t gen = book_layout_generation();
+    const uint32_t style = reader_prev_style_hash();
+    bool hit = (s_prev_page == (int)page && s_prev_generation == gen && s_prev_style_hash == style) ||
+               reader_prev_prefetch_resume(page);
+    if (!hit) return false;
+    memcpy(fb, s_prev_fb, fb_bytes());
+    draw_reader_outer(fb, page);
+    return true;
+}
+static void reader_prev_prefetch_idle(app_ctx_t *ctx) {
+    if (!s_page || !reader_prev_frame_is_clean() ||
+        ctx->consumed || ctx->request_app || ctx->request_menu || ctx->request_return ||
+        (ctx->touch && ctx->touch->touched)) return;
+#if defined(ESP_PLATFORM)
+    if (book_path_is_weread(s_path) && weread_runtime_busy()) return;
+#endif
+    if (!reader_prev_can_cache_page(s_page) || !reader_prev_can_cache_page(s_page - 1)) return;
+    const uint32_t gen = book_layout_generation();
+    if (s_page + 1 < book_layout_page_count() &&
+        !(s_next_page == (int)s_page + 1 && s_next_generation == gen)) return;
+    const uint32_t style = reader_prev_style_hash();
+    const int target = (int)s_page - 1;
+    if (s_prev_page == target && s_prev_generation == gen && s_prev_style_hash == style) return;
+    if (!reader_prev_buffer()) return;
+    if (s_prev_prep_page != target || s_prev_cursor.generation != gen || s_prev_style_hash != style) {
+        s_prev_page = -1;
+        s_prev_prep_page = target;
+        s_prev_generation = gen;
+        s_prev_style_hash = style;
+        memset(&s_prev_cursor, 0, sizeof(s_prev_cursor));
+    }
+    const int64_t deadline = esp_timer_get_time() + BOOK_PREP_IDLE_US;
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) =
+        book_path_is_weread(s_path) ? wr_fg_io_enter() : false;
+#endif
+    for (unsigned row = 0; row < 8; ++row) {
+        if (reader_prev_prefetch_step() != 0 || esp_timer_get_time() >= deadline) break;
+    }
+}
+#endif
 static size_t current_toc_position(void) {
     if(book_kind()==BOOK_KIND_TXT){size_t current=book_navigation_position(s_chapter,reader_page_offset(s_page));if(current!=SIZE_MAX)return current;}
     size_t count = book_navigation_count();
@@ -4322,14 +4494,34 @@ static size_t current_toc_position(void) {
     return selected;
 }
 static void render(app_ctx_t* ctx, uint8_t* fb) {
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) = false;
+    if (book_path_is_weread(s_path) && (s_view != READING || s_toolbar || s_reader_panel != READER_PANEL_NONE)) {
+        weread_reader_input(false);
+        wr_fg_scope = wr_fg_io_enter();
+    }
+#endif
     lock_draw();
     ui_text_set_system_scale(s_view != READING);
     if (s_view == EDIT) { draw_editor(fb); unlock_draw(); return; }
     if (s_view == SEARCH) { draw_search(fb); unlock_draw(); return; }
     if (s_view == IMPORT) { draw_import(fb); unlock_draw(); return; }
-    if (s_view == COVER_LOOKUP) { draw_cover_lookup(fb); unlock_draw(); return; }
-    if (s_view == BULK) { draw_bulk(fb, ctx->leaf); unlock_draw(); return; }
+    if (s_view == COVER_LOOKUP) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        s_fb_clean_page = -1;
+#endif
+        draw_cover_lookup(fb); unlock_draw(); return;
+    }
+    if (s_view == BULK) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        s_fb_clean_page = -1;
+#endif
+        draw_bulk(fb, ctx->leaf); unlock_draw(); return;
+    }
     if (s_view == MANAGE) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        s_fb_clean_page = -1;
+#endif
         ui_clear_page(fb);
         ui_nav_status(fb);
         ui_nav_back(fb, 36, 79);
@@ -4340,6 +4532,9 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
         return;
     }
     if (s_view == TOC) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        s_fb_clean_page = -1;
+#endif
         book_toc_render(fb, s_book_title[0] ? s_book_title : s_title,
                         book_navigation_count(), current_toc_position(), ctx->leaf, s_message);
         if (s_toc_jump_open)
@@ -4348,17 +4543,33 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
         return;
     }
     if (s_view == READING && s_text) {
-        if(s_reader_panel==READER_PANEL_TOUCH_SETTINGS||s_reader_panel==READER_PANEL_TOUCH_MORE){rc_draw_current(fb);unlock_draw();return;}
+        if(s_reader_panel==READER_PANEL_TOUCH_SETTINGS||s_reader_panel==READER_PANEL_TOUCH_MORE){
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+            s_fb_clean_page = -1;
+#endif
+            rc_draw_current(fb);unlock_draw();return;
+        }
         if (s_reader_panel == READER_PANEL_FONT_RECOVERY) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+            s_fb_clean_page = -1;
+#endif
             ui_clear_page(fb);
             draw_font_recovery(fb);
             unlock_draw();
             return;
         }
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        if (!reader_prev_take(fb, s_page)) draw_reader(fb, s_page);
+        reader_prev_record_clean_fb(s_page);
+#else
         draw_reader(fb, s_page);
+#endif
         unlock_draw();
         return;
     }
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    s_fb_clean_page = -1;
+#endif
     ui_clear_page(fb);
     if(shelf_display_style()!=5)ui_root_background(fb);
     ui_nav_status(fb);
@@ -4534,6 +4745,19 @@ static bool present(app_ctx_t* ctx, app_redraw_t redraw) {
     }
     int64_t start = esp_timer_get_time();
     const int64_t frame_minute=ui_nav_clock_minute();
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    if (s_view == READING && s_text &&
+        (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) &&
+        !reader_prev_frame_is_clean()) {
+        lock_draw();
+        reader_prev_snapshot(ctx->fb, s_page);
+        unlock_draw();
+    }
+#endif
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) =
+        (s_view == READING && s_text && book_path_is_weread(s_path)) ? wr_fg_io_enter() : false;
+#endif
     if (redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL) render(ctx, ctx->fb);
     bool prep = kick_prep();
     int64_t drawn = esp_timer_get_time();
@@ -4686,22 +4910,53 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
     s_water_turn_pending = false;
     s_reader_turn_pending = false;
     int64_t started = esp_timer_get_time();
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) =
+        book_path_is_weread(s_path) ? wr_fg_io_enter() : false;
+#endif
     (void)ui_reader_background_prepare(app_settings_book_background_path());
     prepare_inline_image();
     s_reader_image_refresh_pending = !app_settings_reader_hide_images() &&
         book_layout_page_image_count(s_page) > 0 && s_page_images;
     lock_draw();
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    bool next_hit = !s_toolbar && !s_clear_confirm && s_next_fb &&
+                    s_next_page == (int)s_page && s_next_generation == book_layout_generation() &&
+                    (!s_next_promoted || s_next_promoted_style == reader_prev_style_hash());
+    if (!next_hit && !s_toolbar && !s_clear_confirm && reader_prefetch_resume(s_page)) {
+        s_next_promoted = false;
+        next_hit = true;
+    }
+    bool prev_hit = false;
+    if (next_hit) {
+        s_next_promoted = false;
+        memcpy(ctx->fb, s_next_fb, fb_bytes());
+        draw_reader_outer(ctx->fb, s_page);
+    } else if (!s_toolbar && !s_clear_confirm && reader_prev_take(ctx->fb, s_page)) {
+        prev_hit = true;
+    } else {
+        s_next_promoted = false;
+        if (book_path_is_weread(s_path)) weread_reader_input(false);
+        draw_reader(ctx->fb, s_page);
+    }
+    bool cached = next_hit || prev_hit;
+    if (cached && reader_status_visible()) reader_status_paint(ctx->fb);
+    reader_prev_record_clean_fb(s_page);
+#else
     bool cached = !s_toolbar && !s_clear_confirm && s_next_fb &&
                   ((s_next_page == (int)s_page && s_next_generation == book_layout_generation()) ||
                    reader_prefetch_resume(s_page));
     if (cached) {
         memcpy(ctx->fb, s_next_fb, fb_bytes());
         draw_reader_outer(ctx->fb,s_page);
+    } else {
+        if (book_path_is_weread(s_path)) weread_reader_input(false);
+        draw_reader(ctx->fb, s_page);
     }
-    else draw_reader(ctx->fb, s_page);
     // 下一页可能预渲染于数分钟前，复制后以当前时间重绘状态栏。
     // A prefetched page can be minutes old; replace its status with the current time.
     if (cached && reader_status_visible()) reader_status_paint(ctx->fb);
+#endif
     unlock_draw();
     ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, (esp_timer_get_time() - started) / 1000);
     s_area = reader_area();
@@ -4762,6 +5017,9 @@ static void free_book(void) {
     pending_progress_t* pending = pending_find(s_path);
     if (pending && !pending->dirty) pending_discard(s_path);
     invalidate_prep();
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    reader_prev_release();
+#endif
     book_layout_set_image_dims(NULL, NULL);
     s_reader_dims_ctx = (reader_dims_ctx_t){0};
     book_layout_free();
@@ -4834,6 +5092,9 @@ static void release_image_headroom(void) {
     invalidate_prep();
     free(s_next_fb);
     s_next_fb = NULL;
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    reader_prev_release();
+#endif
     unlock_draw();
     invalidate_covers();
     (void)ttf_font_cache_clear_all();
@@ -4936,7 +5197,10 @@ static void prepare_inline_image(void) {
 }
 static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
                             bool last_page, const char *anchor, size_t source_offset) {
-    if (book_path_is_weread(s_path)) {
+    bool wr_already_cached = false;
+    bool wr_profile = book_path_is_weread(s_path);
+    if (wr_profile) {
+        weread_reader_input(false);
         if(s_wr_jump.committing&&!weread_reader_cached(s_path,chapter)){
             copy_text(s_message,sizeof(s_message),"缓存读取失败，请重试");return false;
         }
@@ -4946,6 +5210,12 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
             }
             return false;
         }
+        if (s_wr_jump.committing || s_text) wr_already_cached = true;
+    }
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) = wr_profile ? wr_fg_io_enter() : false;
+#endif
+    if (wr_profile) {
         wr_reader_sample(ctx->now_ms,false);
         if(s_text&&chapter!=s_chapter&&weread_reader_save(ctx->now_ms)!=ESP_OK){
             copy_text(s_message,sizeof(s_message),"本地位置未保存，请检查存储卡后重试");return false;
@@ -4954,9 +5224,8 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     bool clear_toc = chapter != s_chapter || (!anchor && source_offset == SIZE_MAX && !s_part_more && !s_part_base);
     html_text_t loaded = {0};
     size_t anchor_offset = 0;
-    bool wr_profile=book_path_is_weread(s_path);
     int64_t wr_started=wr_profile?esp_timer_get_time():0;
-    esp_err_t err = wr_profile ? weread_reader_prepare(s_path,chapter) : ESP_OK;
+    esp_err_t err = (wr_profile && !wr_already_cached) ? weread_reader_prepare(s_path,chapter) : ESP_OK;
     int64_t wr_prepared=wr_profile?esp_timer_get_time():0;
     if (err == ESP_OK) {
         err = wr_profile ? book_chapter_load_blocks_target(chapter, anchor, source_offset, &anchor_offset, &loaded)
@@ -5011,6 +5280,9 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     reader_dims_ctx_t old_dims_ctx = s_reader_dims_ctx;
     lock_draw();
     invalidate_prep();
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    reader_prev_invalidate();
+#endif
     // 题头几何按当前模式重算，横排留顶部行高、竖排留右侧列宽，绘制与预留不会错开。
     // Recompute the heading geometry for the current mode -- rows at the top horizontally,
     // columns at the right vertically -- so drawing and reservation cannot drift apart.
@@ -5021,7 +5293,7 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
     book_layout_set_runs(loaded.runs, loaded.run_count);
     book_layout_set_inline_images(loaded.notes, loaded.note_count);
     int64_t wr_layout_start=wr_profile?esp_timer_get_time():0;
-    bool ok = book_layout_build_blocks(loaded.utf8, loaded.len, loaded.blocks, loaded.count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(loaded.utf8, loaded.len, loaded.blocks, loaded.count, body_rect(), s_px);
     if(ok&&book_path_is_weread(s_path)){
         size_t actual=chapter;
         ok=book_weread_commit_loaded(&actual,&wr_content_version)==ESP_OK;
@@ -5054,7 +5326,7 @@ static bool load_chapter_at(app_ctx_t* ctx, size_t chapter, size_t offset,
         s_chapter_lead_width = old_lead_width;
         book_layout_set_chapter_lead(old_lead_skip, old_lead_height);
         book_layout_set_chapter_lead_width(old_lead_width);
-        bool restored = s_text && book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        bool restored = s_text && reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
         unlock_draw();
         if (!restored) {
             free_book();
@@ -5132,6 +5404,9 @@ bool app_book_prepare_leave(app_ctx_t *ctx){
     s_reader_notice_until=ctx->now_ms+3000;return false;
 }
 bool app_book_prepare_exit(app_ctx_t *ctx){
+#if defined(ESP_PLATFORM)
+    wr_fg_io_reset();
+#endif
     bool reading=s_text&&book_path_is_weread(s_path);
     if(!reading&&!weread_reader_pending_save())return true;
     wr_chapter_cancel();weread_reader_pause_bg();
@@ -5207,6 +5482,9 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
     invalidate_prep();
     free(s_next_fb);
     s_next_fb = NULL;
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    reader_prev_release();
+#endif
     unlock_draw();
     size_t psram_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     // 仅在 PSRAM 紧张或 OOM 重试时全量清缓存，保留热字形与阅读字体 IO 缓冲以加速开书。
@@ -6402,21 +6680,51 @@ static bool reader_turn_chrome(app_ctx_t *ctx) {
     if(changed){invalidate_prep();s_reader_text_frame=false;}
     return changed;
 }
+static bool wr_reader_turn_cached(int dir) {
+    if (s_toolbar || s_clear_confirm) return false;
+    const uint32_t gen = book_layout_generation();
+    if (dir > 0) {
+        return s_next_fb && s_next_page == (int)s_page + 1 && s_next_generation == gen
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+               && (!s_next_promoted || s_next_promoted_style == reader_prev_style_hash())
+#endif
+               ;
+    }
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    return dir < 0 && s_page > 0 && s_prev_fb && s_prev_page == (int)s_page - 1 &&
+           s_prev_generation == gen && s_prev_style_hash == reader_prev_style_hash();
+#else
+    return false;
+#endif
+}
 static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if(!s_rc_auto_turning)rc_pause_auto();
     if (!s_text || s_clear_confirm) return APP_REDRAW_NONE;
     if(book_path_is_weread(s_path)){
         bool edge=dir>0?s_page+1>=book_layout_page_count():!s_page;
         if(!edge)wr_chapter_cancel();
-        weread_reader_input(edge?wr_reader_text_page():wr_reader_text_turn(dir));
+        weread_reader_input(!edge&&wr_reader_text_turn(dir)&&wr_reader_turn_cached(dir));
     }
     reader_zoom_reset();
     // 页面图片表可能随跨章加载替换，旧页资格以实际成功显示的画面为准。
     // Chapter loads may replace the image table; the old-page eligibility comes from the displayed frame.
     bool from_text_frame = s_reader_text_frame;
     bool changed = true;
-    if (dir > 0 && s_page + 1 < book_layout_page_count()) ++s_page;
-    else if (dir < 0 && s_page) --s_page;
+    if (dir > 0 && s_page + 1 < book_layout_page_count()) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        lock_draw();
+        reader_prev_snapshot(ctx ? ctx->fb : NULL, s_page);
+        unlock_draw();
+#endif
+        ++s_page;
+    } else if (dir < 0 && s_page) {
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        lock_draw();
+        reader_prev_promote_to_next(ctx ? ctx->fb : NULL, s_page);
+        unlock_draw();
+#endif
+        --s_page;
+    }
     else if ((dir > 0 && s_part_more) || (dir < 0 && s_part_base)) {
         size_t destination = dir > 0 ? s_part_base + s_text_len + 1 : s_part_base - 1;
         if (!load_chapter(ctx, s_chapter, destination, false)) {
@@ -6471,8 +6779,8 @@ static app_redraw_t resize_text(app_ctx_t* ctx, int dir) {
     lock_draw();
     invalidate_prep();
     int old = s_px;
-    if (!book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), next)) {
-        bool restored = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), old);
+    if (!reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), next)) {
+        bool restored = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), old);
         unlock_draw();
         if (!restored) {
             free_book();
@@ -6512,7 +6820,7 @@ static app_redraw_t apply_reader_layout(app_ctx_t* ctx, int next_px, int next_ma
     // 正文带随字号与边距变了，题头的预留跟着重算。
     // The body band moved with the size and margin, so the heading's reservation follows.
     refresh_chapter_lead();
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     else {
         s_px = old_px;
@@ -6520,7 +6828,7 @@ static app_redraw_t apply_reader_layout(app_ctx_t* ctx, int next_px, int next_ma
         s_line_spacing = old_line;
         book_layout_set_spacing(old_line, old_para);
         refresh_chapter_lead();
-        (void)book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        (void)reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -6542,12 +6850,12 @@ static app_redraw_t apply_reader_typography(app_ctx_t* ctx, int tracking_index) 
     lock_draw();
     invalidate_prep();
     book_layout_set_typography((tracking_index + APP_BOOK_TRACK_MIN));
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count,
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count,
                                        body_rect_for_tracking(tracking_index), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     else {
         book_layout_set_typography(old_index + APP_BOOK_TRACK_MIN);
-        (void)book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        (void)reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -6568,12 +6876,12 @@ static app_redraw_t apply_reader_indent(app_ctx_t* ctx, int em, int adjustment) 
     invalidate_prep();
     book_layout_set_first_line_indent((unsigned)em);
     book_layout_set_first_line_indent_adjust(adjustment);
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     else {
         book_layout_set_first_line_indent(old_em);
         book_layout_set_first_line_indent_adjust(old_adjustment);
-        (void)book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        (void)reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -6700,7 +7008,7 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
     // vertically, rows at the top horizontally.
     apply_chapter_lead(s_chapter_heading_title, s_chapter_heading_label, s_chapter_lead_skip,
                        s_chapter_lead_row_height);
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     bool restored = true;
     if (ok) s_page = book_layout_page_for_offset(off);
     else {
@@ -6714,7 +7022,7 @@ static app_redraw_t apply_reader_option(app_ctx_t* ctx, int kind) {
         }
         apply_chapter_lead(s_chapter_heading_title, s_chapter_heading_label, s_chapter_lead_skip,
                        s_chapter_lead_row_height);
-        restored = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        restored = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
         copy_text(s_reader_notice, sizeof(s_reader_notice), "排版失败，请重试");
         s_reader_notice_until = esp_timer_get_time() / 1000 + 1800;
     }
@@ -6782,11 +7090,11 @@ static app_redraw_t select_reading_font_item(app_ctx_t* ctx, const ttf_font_item
     size_t off = book_layout_page_start_offset(s_page);
     lock_draw();
     invalidate_prep();
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     else if (previous[0]) {
         (void)ttf_font_open(previous);
-        (void)book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        (void)reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) { reader_font_choice_finish(); return APP_REDRAW_PAGE; }
@@ -7357,11 +7665,11 @@ static app_redraw_t adjust_spacing(app_ctx_t* ctx, int control) {
     lock_draw();
     invalidate_prep();
     book_layout_set_spacing(line, para);
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     else {
         book_layout_set_spacing(old_line, old_para);
-        (void)book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        (void)reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     }
     unlock_draw();
     if (!ok) return APP_REDRAW_NONE;
@@ -7394,7 +7702,7 @@ static app_redraw_t select_reading_font(app_ctx_t* ctx, int style) {
     save_progress();
     lock_draw();
     invalidate_prep();
-    bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+    bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
     if (ok) s_page = book_layout_page_for_offset(off);
     copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
     unlock_draw();
@@ -8100,6 +8408,9 @@ static void on_enter(app_ctx_t* ctx) {
 
 }
 static void book_on_exit(app_ctx_t* ctx) {
+#if defined(ESP_PLATFORM)
+    wr_fg_io_reset();
+#endif
     cancel_shelf_open();
     app_book_ticket_sample(ctx->now_ms, false);
     cover_lookup_cleanup();
@@ -8135,6 +8446,9 @@ static void book_on_exit(app_ctx_t* ctx) {
     free_book();
     free(s_next_fb);
     s_next_fb = NULL;
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+    reader_prev_release();
+#endif
     if(s_prep_task){vTaskDelete(s_prep_task);s_prep_task=NULL;}
     if(s_prep_done){vSemaphoreDelete(s_prep_done);s_prep_done=NULL;}
     if (s_draw_lock) { vSemaphoreDelete(s_draw_lock); s_draw_lock = NULL; }
@@ -9158,7 +9472,7 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
         save_progress();
         lock_draw();
         invalidate_prep();
-        bool ok = book_layout_build_blocks(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
+        bool ok = reader_build_blocks_guarded(s_text, s_text_len, s_blocks, s_block_count, body_rect(), s_px);
         if (ok) s_page = book_layout_page_for_offset(off);
         copy_text(s_font_path, sizeof(s_font_path), ttf_font_path());
         unlock_draw();
@@ -9168,7 +9482,12 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
     app_redraw_t metadata=reader_metadata_tick(ctx);
     if(metadata!=APP_REDRAW_NONE)return metadata;
     app_redraw_t clock=reader_clock_tick(ctx);
-    if(clock==APP_REDRAW_NONE)reader_prefetch_idle(ctx);
+    if(clock==APP_REDRAW_NONE){
+        reader_prefetch_idle(ctx);
+#if defined(ESP_PLATFORM) || defined(KIIKO_TEST_PREV_CACHE)
+        reader_prev_prefetch_idle(ctx);
+#endif
+    }
     return clock;
 }
 static void before_lock(app_ctx_t* ctx) {

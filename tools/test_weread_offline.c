@@ -35,7 +35,7 @@ int weread_test_statvfs(const char *path,struct statvfs *out){
 }
 esp_err_t actual_write_json(const char *,const cJSON *);
 esp_err_t wr_write_json(const char *path,const cJSON *o){
-    if(fail_publish&&strstr(path,"/chapter-"))return ESP_FAIL;
+    if(fail_publish&&(strstr(path,"/chapter-")||strstr(path,"/M/")))return ESP_FAIL;
     return actual_write_json(path,o);
 }
 static esp_err_t request(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){
@@ -169,7 +169,7 @@ int main(int argc,char **argv){
     char root[512],map_path[600];paths(40,root,map_path);
     FILE *f=fopen(map_path,"r+b");assert(f);weread_position_header_t h={0};assert(fread(&h,sizeof(h),1,f)==1);h.bytes++;rewind(f);assert(fwrite(&h,sizeof(h),1,f)==1&&!fclose(f));
     assert(!weread_chapter_cached("offline_book",40));
-    char manifest[512];assert(wr_cache_path("offline_book","chapter-40.json",manifest,sizeof(manifest))==ESP_OK);
+    char manifest[512];assert(weread_chapter_manifest_path("offline_book",40,manifest,sizeof(manifest))==ESP_OK);
     cJSON *before=NULL,*after=NULL;assert(wr_read_json(manifest,&before)==ESP_OK);
     free_bytes=512u*1024*1024;fail_publish=true;assert(weread_chapter_download_ex("offline_book",40,true)==ESP_FAIL);fail_publish=false;
     assert(wr_read_json(manifest,&after)==ESP_OK&&!strcmp(wr_string(before,"root"),wr_string(after,"root")));cJSON_Delete(before);cJSON_Delete(after);

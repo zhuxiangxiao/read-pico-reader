@@ -2,12 +2,12 @@
 """Tier 1 Feature Coverage: Bookshelf, Offline Browsing & TOC Cache (R3)
 
 Covers:
-- Feature 13: GET /shelf/sync Incremental Sync (synckey > 0, onlyBookid=1, modified IDs, progress, removed books)
+- Feature 13: GET /shelf/sync Single-Shot Incremental Sync (synckey > 0, lectureSynckey=0, reject onlyBookid=1, empty no-op, removed books)
 - Feature 14: GET /shelf/sync Full Sync (synckey=0, full catalog, reconciliation, readUpdateTime, progress mapping)
 - Feature 15: lectureBooks Filtering (audio/podcast filtering, totalWords==0 check, EPUB/TXT retention, empty list safety)
-- Feature 16: POST /shelf/syncbook Batch Details Sync (chunking <=20 IDs, request payload, catalog merging, partial response, multi-batch)
+- Feature 16: GET /book/info Single Book Details Refresh (?bookId=...&myzy=1, version normalization, 404 safety, multi-book sequential refresh)
 - Feature 17: Local Shelf Persistence & Sorting (shelf.json layout, readUpdateTime DESC sort, tie-breaking, atomic write, offline load)
-- Feature 18: POST /book/chapterInfos TOC Sync (chapter list parsing, clearAll:1 invalidation, clearAll:0 merge, empty TOC safety)
+- Feature 18: POST /book/chapterInfos TOC Sync (maxfreeIdx:[0], chapter list parsing, clearAll:1 invalidation, clearAll:0 merge, empty TOC safety)
 - Feature 19: Local TOC Storage (cache/<bookId>/chapters.json layout, synckey/bookVersion, atomic write, directory auto-create, offline open)
 - Feature 20: High-Res Cover Transformation & Backoff (/s_ to /t6_, non-/s_ intact, 5s/15s/45s backoff, 404 fallback, counter reset)
 """
@@ -81,28 +81,31 @@ def set_mock_state(state: dict):
 
 
 # ==============================================================================
-# Feature 13: GET /shelf/sync Incremental Sync
+# Feature 13: GET /shelf/sync Single-Shot Incremental Sync
 # ==============================================================================
 
 def test_f13_incremental_query_params():
-    """Verify incremental sync sends onlyBookid=1 and existing synckey > 0."""
+    """Verify incremental sync uses lectureSynckey=0 and rejects legacy onlyBookid=1."""
     reset_mock_state()
-    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+    bad_status, _, _ = api_request("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+    assert bad_status == 400
+
+    status, _, body = api_request("GET", "/shelf/sync?synckey=500&lectureSynckey=0")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    assert "bookIds" in data
+    assert "books" in data
     assert "bookProgress" in data
-    assert "synckey" in data
-    assert data["synckey"] > 1000
+    assert data["synckey"] == 1000
 
 
 def test_f13_incremental_returns_modified_ids():
-    """Verify incremental sync returns bookIds for updated books."""
+    """Verify incremental sync with newer server synckey returns updated books directly."""
     reset_mock_state()
-    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+    set_mock_state({"synckey": 1500})
+    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&lectureSynckey=0")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    ids = [b["bookId"] for b in data["bookIds"]]
+    ids = [b["bookId"] for b in data["books"]]
     assert "test_book_101" in ids
 
 
@@ -111,28 +114,29 @@ def test_f13_incremental_updates_local_synckey():
     local_state = {"synckey": 1000}
     reset_mock_state()
     set_mock_state({"synckey": 1500})
-    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&lectureSynckey=0")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     local_state["synckey"] = data["synckey"]
-    assert local_state["synckey"] == 1501
+    assert local_state["synckey"] == 1500
 
 
 def test_f13_incremental_empty_changes():
-    """Verify client handles empty changes cleanly when no books are updated."""
+    """Verify client handles empty changes cleanly when synckey matches."""
     reset_mock_state()
-    set_mock_state({"books": [], "progress_data": {}})
-    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&onlyBookid=1")
+    status, _, body = api_request("GET", "/shelf/sync?synckey=1000&lectureSynckey=0")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    assert data["bookIds"] == []
+    assert data["books"] == []
     assert data["bookProgress"] == []
+    assert data["removed"] == []
+    assert data["synckey"] == 1000
 
 
 def test_f13_incremental_removed_books_purging():
     """Verify books in the 'removed' array are purged from the local shelf."""
     local_shelf = {"book_keep": {"title": "Keep"}, "book_remove": {"title": "Remove"}}
-    sync_response = {"removed": ["book_remove"], "bookIds": []}
+    sync_response = {"removed": ["book_remove"], "books": []}
     for r_id in sync_response.get("removed", []):
         local_shelf.pop(r_id, None)
     assert "book_remove" not in local_shelf
@@ -264,63 +268,52 @@ def test_f15_empty_lecture_books_safety():
 
 
 # ==============================================================================
-# Feature 16: POST /shelf/syncbook Batch Details Sync
+# Feature 16: GET /book/info Single Book Details Refresh
 # ==============================================================================
 
 def test_f16_syncbook_batch_chunking():
-    """Verify batching book IDs into chunks of <= 20 IDs per request."""
-    book_ids = [f"book_{i}" for i in range(55)]
-    chunk_size = 20
-    chunks = [book_ids[i:i + chunk_size] for i in range(0, len(book_ids), chunk_size)]
-    assert len(chunks) == 3
-    assert len(chunks[0]) == 20
-    assert len(chunks[1]) == 20
-    assert len(chunks[2]) == 15
+    """Verify version normalization prefers bookVersion/version consistently."""
+    info = {"bookId": "test_book_101", "version": 108}
+    normalized_ver = info.get("bookVersion") or info.get("version") or 0
+    assert normalized_ver == 108
 
 
 def test_f16_syncbook_payload_format():
-    """Verify POST /shelf/syncbook sends bookIds array."""
+    """Verify GET /book/info?bookId=...&myzy=1 returns authoritative book metadata."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"]})
+    status, _, body = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    assert "books" in data
-    assert any(b["bookId"] == "test_book_101" for b in data["books"])
+    assert data["bookId"] == "test_book_101"
+    assert data["version"] >= 100
 
 
 def test_f16_syncbook_merges_details():
-    """Verify syncbook details are merged into local shelf metadata."""
+    """Verify /book/info details are merged into local shelf metadata."""
     local_shelf = {"test_book_101": {"bookId": "test_book_101"}}
     reset_mock_state()
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"]})
+    status, _, body = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    for b in data["books"]:
-        local_shelf[b["bookId"]].update(b)
+    local_shelf[data["bookId"]].update(data)
     assert local_shelf["test_book_101"]["title"] == "测试小说：荒原起源"
 
 
 def test_f16_syncbook_partial_match():
-    """Verify syncbook handles server returning a subset of requested IDs."""
+    """Verify /book/info returns 404 when bookId is missing."""
     reset_mock_state()
-    # Request valid ID and non-existent ID
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101", "nonexistent_999"]})
-    assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    returned_ids = [b["bookId"] for b in data["books"]]
-    assert "test_book_101" in returned_ids
-    assert "nonexistent_999" not in returned_ids
+    status, _, _ = api_request("GET", "/book/info?bookId=nonexistent_999&myzy=1")
+    assert status == 404
 
 
 def test_f16_syncbook_multi_batch_assembly():
-    """Verify multi-batch requests combine cleanly into single shelf catalog."""
-    batches = [["test_book_101"], ["txt_book_202"]]
+    """Verify sequential /book/info refreshes update multiple books cleanly."""
     collected_books = []
     reset_mock_state()
-    for batch in batches:
-        status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": batch})
+    for bid in ("test_book_101", "txt_book_202"):
+        status, _, body = api_request("GET", f"/book/info?bookId={bid}&myzy=1")
         assert status == 200
-        collected_books.extend(json.loads(body.decode("utf-8"))["books"])
+        collected_books.append(json.loads(body.decode("utf-8")))
     assert len(collected_books) == 2
     ids = {b["bookId"] for b in collected_books}
     assert ids == {"test_book_101", "txt_book_202"}
@@ -403,9 +396,9 @@ def test_f17_shelf_offline_loading():
 # ==============================================================================
 
 def test_f18_chapter_infos_request():
-    """Verify request sends bookIds array to fetch chapter TOC."""
+    """Verify request sends bookIds & maxfreeIdx:[0] to fetch chapter TOC."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"]})
+    status, _, body = api_request("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"], "synckeys": [0], "updateTimes": [0], "maxfreeIdx": [0]})
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert "data" in data
@@ -416,7 +409,7 @@ def test_f18_chapter_infos_request():
 def test_f18_chapter_infos_schema():
     """Verify chapterInfos response contains chapterUid, title, level, wordCount."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"]})
+    status, _, body = api_request("POST", "/book/chapterInfos", {"bookIds": ["test_book_101"], "synckeys": [0], "updateTimes": [0], "maxfreeIdx": [0]})
     assert status == 200
     ch_list = json.loads(body.decode("utf-8"))["data"][0]["updated"]
     ch1 = ch_list[0]

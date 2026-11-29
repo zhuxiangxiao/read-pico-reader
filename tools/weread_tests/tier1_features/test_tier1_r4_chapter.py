@@ -477,14 +477,13 @@ def test_f26_detect_2063_error():
 
 
 def test_f26_refetch_updated_book_version():
-    """Verify client refetches updated bookVersion via /shelf/syncbook on -2063."""
+    """Verify client refetches updated bookVersion via /book/info?myzy=1 on -2063."""
     reset_mock_state()
     set_mock_state({"book_version": 105})
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"]})
+    status, _, body = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    book = next(b for b in data["books"] if b["bookId"] == "test_book_101")
-    assert book["bookVersion"] == 100 or book["bookVersion"] >= 100
+    book = json.loads(body.decode("utf-8"))
+    assert book["bookVersion"] >= 100
 
 
 def test_f26_retry_download_with_new_version():

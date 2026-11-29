@@ -3,16 +3,17 @@
 
 Implements:
 - Control API: /mock/control/reset, /mock/control/set_state, /mock/control/history, /mock/control/health
-- WeRead Auth API: /web/getuid, /web/getlogininfo, /weblogin
-- WeRead Shelf & TOC: /shelf/sync, /shelf/syncbook, /book/chapterInfos
-- WeRead Content & Progress: /book/chapterdownload, /book/getProgress, /book/read
-- Security checks: Outbound sensitive header stripping detection on untrusted paths.
+- WeRead Auth API (E-Ink 2.1.2 BOOX): /wxticket, /connect/sdk/qrconnect, /connect/l/qrconnect, /login
+- WeRead Shelf & TOC: /shelf/sync, /book/info, /book/chapterInfos
+- WeRead Content & Progress: /book/chapterdownload, /book/getProgress, /feature, /config, /book/read, /book/batchUploadProgress
+- Security checks: Outbound sensitive header stripping detection on untrusted/OAuth/unauth paths & no Cookie header.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -151,6 +152,69 @@ def encrypt_encrypt_key(password: bytes | str, secret: str) -> str:
     return base64.b64encode(cipher).decode("ascii")
 
 
+_EINK_REMAP = bytes([
+    52,202,85,64,29,182,147,198,49,48,41,53,50,167,184,17,
+    194,181,22,250,139,177,36,164,16,144,4,233,8,248,59,138,
+    156,140,68,249,188,92,105,226,161,218,210,211,117,137,247,30,
+    45,80,86,215,114,83,191,34,251,32,15,1,46,69,135,110,
+    102,72,242,224,205,254,103,169,67,244,148,81,206,165,74,238,
+    19,38,142,204,170,51,20,93,14,57,187,207,145,43,129,77,
+    234,153,236,26,44,133,197,217,54,116,75,24,225,241,61,157,
+    65,159,180,23,13,214,76,190,220,175,151,40,119,240,98,255,
+    113,193,200,39,143,108,104,168,155,230,89,28,27,18,9,152,
+    78,63,6,55,0,186,31,10,25,47,201,213,208,87,73,111,
+    253,37,228,97,12,66,203,150,100,95,219,173,96,35,141,154,
+    109,195,196,94,62,185,146,106,189,91,7,127,118,149,237,79,
+    171,132,122,128,231,120,199,229,235,115,131,107,252,56,70,125,
+    71,101,179,82,99,58,5,209,239,163,166,222,158,60,2,174,
+    178,123,160,246,243,42,192,172,134,3,90,84,11,245,130,212,
+    126,227,223,176,216,221,33,232,124,136,162,121,88,112,183,21,
+])
+
+
+def _eink_rotate(val: bytes) -> bytes:
+    chk = 0
+    for b in val:
+        chk ^= b
+    off = (chk % 11) % len(val)
+    return val if off == 0 else val[-off:] + val[:-off]
+
+
+def eink_sign(parts: list[str]) -> str:
+    encoded = [b"5a6f1"]
+    for p in parts:
+        encoded.append(bytes(_EINK_REMAP[b] for b in str(p).encode("utf-8")))
+    encoded.sort()
+    d1 = hashlib.sha256(_eink_rotate(b"".join(encoded))).hexdigest().encode("ascii")
+    return hashlib.sha256(_eink_rotate(d1)).hexdigest()
+
+
+def eink_login_signature(timestamp_ms: int | str, device_id: str, random_val: int | str) -> str:
+    return hashlib.sha256(f"{timestamp_ms}{device_id}{random_val}".encode("utf-8")).hexdigest()
+
+
+def verify_eink_book_sig(vid: str, body: dict, guest_token: str) -> bool:
+    hours = body.get("hours")
+    if not isinstance(hours, list):
+        return False
+    parts = [
+        str(vid),
+        str(body.get("deviceId", "")),
+        str(body.get("appId", "")),
+        str(body.get("bookId", "")),
+        str(body.get("risk", 0)),
+        str(body.get("recordCreateTimeZone", "")),
+        str(body.get("readingTime", 0)),
+        "0",
+    ]
+    for h in hours:
+        if not isinstance(h, dict):
+            return False
+        parts.append(f"{h.get('startOfHour')}_{h.get('timeZone')}_{h.get('readingTime')}_{h.get('ttsTime', 0)}")
+    expected = eink_sign([guest_token, str(body.get("random")), str(body.get("timestamp")), "_".join(parts)])
+    return body.get("signature") == expected
+
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -166,11 +230,15 @@ class MockServerState:
     def reset(self) -> None:
         with self.lock:
             self.history: list[dict] = []
-            self.qr_status = "CONFIRMED"  # WAITING_CONFIRM, NEED_OTP, CONFIRMED, LOGIN_TIMEOUT, LOGIN_CANCELLED
+            self.qr_status = "CONFIRMED"  # WAITING_SCAN, WAITING_CONFIRM, CONFIRMED, TIMEOUT/LOGIN_TIMEOUT, CANCELLED/LOGIN_CANCELLED
             self.current_vid = 12345678
             self.current_skey = "mock_skey_123456"
             self.access_token = "mock_access_token_token"
             self.refresh_token = "mock_refresh_token_xyz"
+            self.guest_token = "mock_guest_token_abc"
+            self.config_token = "mock_config_token_xyz"
+            self.wx_ticket_sig = "mock_wx_ticket_sig"
+            self.chapter_tars: dict[str, str] = {}
             self.token_valid = True
             self.force_error: dict | None = None
             self.endpoint_errors: dict[str, dict] = {}
@@ -327,13 +395,20 @@ class WeReadMockRequestHandler(BaseHTTPRequestHandler):
         }
         GLOBAL_STATE.record_request(req_record)
 
-        # Security check: sensitive headers on untrusted endpoints
+        # Security check: sensitive headers on untrusted, WeChat OAuth, or unauthenticated endpoints
         is_untrusted = (
             path.startswith("/untrusted")
             or path.startswith("/thirdparty")
+            or path == "/mock/cover-bytes"
             or "untrusted" in self.headers.get("Host", "")
         )
-        if is_untrusted:
+        is_oauth_or_unauth = (
+            path.startswith("/connect/sdk/qrconnect")
+            or path.startswith("/connect/l/qrconnect")
+            or path.startswith("/wxticket")
+            or path.startswith("/login")
+        )
+        if is_untrusted or is_oauth_or_unauth:
             sensitive = ["cookie", "authorization", "accesstoken", "vid"]
             leaked = [h for h in sensitive if h in headers_dict]
             if leaked:
@@ -341,6 +416,14 @@ class WeReadMockRequestHandler(BaseHTTPRequestHandler):
                     {"path": path, "leaked_headers": leaked, "headers": headers_dict}
                 )
                 self._send_json(403, {"error": "SecurityViolation", "leaked": leaked})
+                return False
+        elif not path.startswith("/mock/"):
+            # Authenticated E-Ink 2.1.2 endpoints must never carry Cookie headers
+            if "cookie" in headers_dict:
+                GLOBAL_STATE.record_security_violation(
+                    {"path": path, "leaked_headers": ["cookie"], "headers": headers_dict}
+                )
+                self._send_json(403, {"error": "SecurityViolation", "leaked": ["cookie"]})
                 return False
         return True
 
@@ -413,64 +496,108 @@ class WeReadMockRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # WeRead endpoints
-        if path == "/web/getuid":
-            # Returns QR login session UID
-            self._send_json(200, {"data": {"uid": "mock_uid_1234567890abcdef"}})
+        # WeRead E-Ink 2.1.2 endpoints
+        if path == "/wxticket":
+            self._send_json(200, {
+                "signature": GLOBAL_STATE.wx_ticket_sig,
+                "timeStamp": int(time.time()),
+            })
+            return
+
+        if path == "/connect/sdk/qrconnect":
+            required = ("appid", "noncestr", "timestamp", "scope", "signature")
+            if not all(query.get(k, [""])[0] for k in required):
+                self._send_json(400, {"errcode": -1, "errmsg": "missing qrconnect params"})
+                return
+            self._send_json(200, {"errcode": 0, "uuid": "mock_uuid_1234567890abcdef"})
+            return
+
+        if path == "/connect/l/qrconnect":
+            if not query.get("uuid", [""])[0]:
+                self._send_json(400, {"wx_errcode": 400})
+                return
+            qr = GLOBAL_STATE.qr_status
+            if qr == "WAITING_SCAN":
+                self._send_json(200, {"wx_errcode": 408})
+            elif qr == "WAITING_CONFIRM":
+                self._send_json(200, {"wx_errcode": 404})
+            elif qr in ("TIMEOUT", "LOGIN_TIMEOUT"):
+                self._send_json(200, {"wx_errcode": 402})
+            elif qr in ("CANCELLED", "LOGIN_CANCELLED"):
+                self._send_json(200, {"wx_errcode": 403})
+            else:  # CONFIRMED
+                self._send_json(200, {"wx_errcode": 405, "wx_code": "mock_wx_code_xyz123"})
             return
 
         if path == "/shelf/sync":
-            # Bookshelf sync (full or incremental)
+            if query.get("onlyBookid", ["0"])[0] == "1":
+                self._send_json(400, {"errcode": -400, "errmsg": "onlyBookid rejected in E-Ink 2.1.2"})
+                return
             synckey_req = int(query.get("synckey", ["0"])[0])
-            only_book_id = query.get("onlyBookid", ["0"])[0] == "1"
-
-            if only_book_id and synckey_req > 0:
-                # Incremental sync
-                book_ids = [{"bookId": b["bookId"], "type": 0} for b in GLOBAL_STATE.books]
-                progress_list = [
-                    {"bookId": bid, "chapterUid": p.get("chapterUid", 1), "progress": p.get("progress", 0), "updateTime": p.get("updateTime", 1700000000)}
-                    for bid, p in GLOBAL_STATE.progress_data.items()
-                ]
+            if synckey_req > 0 and synckey_req == GLOBAL_STATE.synckey:
                 self._send_json(200, {
-                    "bookIds": book_ids,
-                    "bookProgress": progress_list,
-                    "removed": [],
-                    "synckey": GLOBAL_STATE.synckey + 1,
-                })
-            else:
-                # Full sync: includes lectureBooks to test filtering
-                book_ids = [b["bookId"] for b in GLOBAL_STATE.books]
-                progress_list = [
-                    {"bookId": bid, "chapterUid": p.get("chapterUid", 1), "progress": p.get("progress", 0), "updateTime": p.get("updateTime", 1700000000)}
-                    for bid, p in GLOBAL_STATE.progress_data.items()
-                ]
-                self._send_json(200, {
-                    "books": GLOBAL_STATE.books,
-                    "bookIds": book_ids,
-                    "bookProgress": progress_list,
-                    "lectureBooks": GLOBAL_STATE.lecture_books,
+                    "books": [],
+                    "bookProgress": [],
                     "removed": [],
                     "synckey": GLOBAL_STATE.synckey,
                 })
+                return
+            progress_list = [
+                {"bookId": bid, "chapterUid": p.get("chapterUid", 1), "progress": p.get("progress", 0), "updateTime": p.get("updateTime", 1700000000)}
+                for bid, p in GLOBAL_STATE.progress_data.items()
+            ]
+            self._send_json(200, {
+                "books": GLOBAL_STATE.books,
+                "bookProgress": progress_list,
+                "lectureBooks": GLOBAL_STATE.lecture_books,
+                "removed": [],
+                "synckey": GLOBAL_STATE.synckey,
+            })
+            return
+
+        if path == "/book/info":
+            book_id = query.get("bookId", [""])[0]
+            match = next((b for b in GLOBAL_STATE.books if b.get("bookId") == book_id), None)
+            if not match:
+                self._send_json(404, {"errcode": -100, "errmsg": "book not found"})
+                return
+            out = dict(match)
+            out.setdefault("version", out.get("bookVersion", GLOBAL_STATE.book_version))
+            out.setdefault("lastChapterIdx", len(GLOBAL_STATE.chapters.get(book_id, [])))
+            self._send_json(200, out)
+            return
+
+        if path == "/feature":
+            self._send_json(200, {"feature": {"guest_token": GLOBAL_STATE.guest_token}})
+            return
+
+        if path == "/config":
+            self._send_json(200, {"token": GLOBAL_STATE.config_token})
+            return
+
+        if path.startswith("/mock/chapter_tar/"):
+            key = path[len("/mock/chapter_tar/"):]
+            payload = GLOBAL_STATE.chapter_tars.get(key)
+            if payload is None:
+                self._send_json(404, {"errcode": -404, "errmsg": "chapter_tar not found"})
+                return
+            raw_tar = base64.b64decode(payload) if isinstance(payload, str) else bytes(payload)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-tar")
+            self.send_header("Content-Length", str(len(raw_tar)))
+            self.end_headers()
+            self.wfile.write(raw_tar)
             return
 
         if path == "/book/chapterdownload":
             self._handle_chapter_download(query)
             return
 
-        if path in ("/book/getProgress", "/web/book/getProgress"):
+        if path == "/book/getProgress":
             book_id = query.get("bookId", ["test_book_101"])[0]
-            prog = GLOBAL_STATE.progress_data.get(book_id, {
-                "chapterUid": 1,
-                "chapterIdx": 1,
-                "chapterOffset": 0,
-                "pageOffset": 0,
-                "bookVersion": 100,
-                "progress": 0,
-                "readingTime": 0,
-                "updateTime": int(time.time()),
-                "summary": "第一章",
-            })
+            prog = GLOBAL_STATE.progress_data.get(book_id)
+            if not prog:
+                prog = {"bookId": book_id, "chapterUid": 0, "progress": 0}
             self._send_json(200, {"bookId": book_id, "book": prog})
             return
 
@@ -508,76 +635,43 @@ class WeReadMockRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"status": "error", "message": str(exc)})
             return
 
-        # WeRead Auth endpoints
-        if path == "/web/getlogininfo":
-            # Polling QR confirmation status
-            qr = GLOBAL_STATE.qr_status
-            if qr == "WAITING_CONFIRM":
-                self._send_json(200, {"data": {"succeed": False}})
-            elif qr == "NEED_OTP":
-                self._send_json(200, {"data": {"succeed": False, "logicCode": "NEED_OTP"}})
-            elif qr == "LOGIN_TIMEOUT":
-                self._send_json(200, {"data": {"succeed": False, "logicCode": "LOGIN_TIMEOUT"}})
-            elif qr == "LOGIN_CANCELLED":
-                self._send_json(200, {"data": {"succeed": False, "logicCode": "LOGIN_CANCELLED"}})
-            else:  # CONFIRMED
-                self._send_json(200, {
-                    "vid": GLOBAL_STATE.current_vid,
-                    "skey": GLOBAL_STATE.current_skey,
-                    "code": "mock_qr_code_xyz123",
-                    "redirect_uri": "https://weread.qq.com",
-                    "pf": "2",
-                    "expireMode": 0,
-                    "isAutoLogout": 0,
-                    "wxNickName": "KiikoReader",
-                })
-            return
-
-        if path == "/weblogin":
-            # Handles initial device login (deviceType=4) and renewal (deviceType=7)
-            dt_q = query.get("deviceType", [""])[0]
-            dt_body = 0
+        # WeRead E-Ink 2.1.2 Auth endpoints
+        if path == "/login":
             try:
                 b_json = json.loads(body.decode("utf-8")) if body else {}
-                dt_body = b_json.get("deviceType", 0)
             except Exception:
-                pass
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid json"})
+                return
+            dev_id = str(b_json.get("deviceId", ""))
+            dev_name = str(b_json.get("deviceName", ""))
+            dev_type = b_json.get("deviceType")
+            ts = b_json.get("timestamp")
+            rnd = b_json.get("random")
+            sig = str(b_json.get("signature", ""))
+            expected_sig = eink_login_signature(ts, dev_id, rnd) if (ts is not None and rnd is not None) else ""
+            if dev_type != 3 or dev_name != "BOOX" or not dev_id or sig != expected_sig:
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid login signature or deviceType"})
+                return
 
-            if dt_q == "7" or dt_body == 7:
-                # Renewal
+            if "refreshToken" in b_json:
+                if not b_json.get("refreshToken"):
+                    self._send_json(401, {"errcode": -2013, "errmsg": "missing refreshToken"})
+                    return
                 self._send_json(200, {
+                    "vid": GLOBAL_STATE.current_vid,
                     "accessToken": "mock_renewed_access_token",
                     "refreshToken": "mock_renewed_refresh_token",
                 })
-            else:
-                # Initial device login (deviceType=4)
-                extra = {
-                    "Set-Cookie": f"wr_vid={GLOBAL_STATE.current_vid}; Path=/; Domain=.weread.qq.com; Secure; HttpOnly, "
-                                  f"wr_skey={GLOBAL_STATE.access_token}; Path=/; Domain=.weread.qq.com; Secure; HttpOnly, "
-                                  f"wr_rt={GLOBAL_STATE.refresh_token}; Path=/; Domain=.weread.qq.com; Secure; HttpOnly"
-                }
-                self._send_json(200, {
-                    "webLoginVid": str(GLOBAL_STATE.current_vid),
-                    "accessToken": GLOBAL_STATE.access_token,
-                    "refreshToken": GLOBAL_STATE.refresh_token,
-                }, extra_headers=extra)
-            return
+                return
 
-        if path == "/shelf/syncbook":
-            # Batch fetch book details
-            try:
-                b_json = json.loads(body.decode("utf-8")) if body else {}
-                req_bids = set(b_json.get("bookIds", []))
-            except Exception:
-                req_bids = set()
-
-            matched = [b for b in GLOBAL_STATE.books if b["bookId"] in req_bids] if req_bids else GLOBAL_STATE.books
+            if not b_json.get("code") or not b_json.get("installId"):
+                self._send_json(400, {"errcode": -400, "errmsg": "missing code or installId"})
+                return
             self._send_json(200, {
-                "books": matched,
-                "bookProgress": [
-                    {"bookId": b["bookId"], "progress": 15, "chapterUid": 1}
-                    for b in matched
-                ]
+                "vid": GLOBAL_STATE.current_vid,
+                "accessToken": GLOBAL_STATE.access_token,
+                "refreshToken": GLOBAL_STATE.refresh_token,
+                "name": "KiikoReader",
             })
             return
 
@@ -601,19 +695,73 @@ class WeReadMockRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"data": out_data})
             return
 
-        if path in ("/book/read", "/web/book/read"):
-            # Reading progress report
-            if path == "/web/book/read":
-                # Verify signed fallback parameters
-                try:
-                    b_json = json.loads(body.decode("utf-8")) if body else {}
-                    if "s" not in b_json or "b" not in b_json:
-                        # Direct unauthenticated body on web endpoint returns empty 200 (silent drop)
-                        self._send_json(200, {})
-                        return
-                except Exception:
-                    pass
+        def _valid_book_sig(vid_val: str, entry: dict) -> bool:
+            if verify_eink_book_sig(vid_val, entry, GLOBAL_STATE.guest_token):
+                return True
+            if "/feature" in GLOBAL_STATE.endpoint_errors:
+                return verify_eink_book_sig(vid_val, entry, "5ecdcfd7f")
+            return False
+
+        def _update_prog(entry: dict) -> None:
+            bid = str(entry.get("bookId", ""))
+            if not bid:
+                return
+            GLOBAL_STATE.progress_data[bid] = {
+                "chapterUid": entry.get("chapterUid", 1),
+                "chapterIdx": entry.get("chapterIdx", 1),
+                "chapterOffset": entry.get("chapterOffset", 0),
+                "bookVersion": entry.get("bookVersion", 0),
+                "progress": entry.get("progress", 0),
+                "readingTime": entry.get("readingTime", 0),
+                "updateTime": entry.get("timestamp", int(time.time())),
+                "summary": entry.get("summary", ""),
+            }
+
+        if path == "/book/read":
+            vid_hdr = self.headers.get("vid", "")
+            try:
+                b_json = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid json"})
+                return
+            if (not b_json.get("deviceId") or not b_json.get("installId") or
+                    b_json.get("appId") != b_json.get("deviceId") or
+                    not isinstance(b_json.get("hours"), list) or
+                    not b_json.get("recordCreateTimeZone") or
+                    not _valid_book_sig(vid_hdr, b_json)):
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid E-Ink read signature"})
+                return
+            _update_prog(b_json)
             self._send_json(200, {"succ": 1, "synckey": GLOBAL_STATE.synckey + 5})
+            return
+
+        if path == "/book/batchUploadProgress":
+            vid_hdr = self.headers.get("vid", "")
+            try:
+                b_json = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid json"})
+                return
+            outer_ts = b_json.get("timestamp")
+            outer_rnd = b_json.get("random")
+            outer_sig = b_json.get("signature", "")
+            exp_outer = hashlib.sha256(f"{outer_ts}{GLOBAL_STATE.config_token}{outer_rnd}".encode("utf-8")).hexdigest()
+            books = b_json.get("books")
+            if outer_sig != exp_outer or not isinstance(books, list) or not books:
+                self._send_json(400, {"errcode": -400, "errmsg": "invalid outer batch signature"})
+                return
+            for entry in books:
+                if not isinstance(entry, dict) or entry.get("isResendReadingInfo") != 1 or not _valid_book_sig(vid_hdr, entry):
+                    self._send_json(400, {"errcode": -400, "errmsg": "invalid inner batch signature"})
+                    return
+                if "chapterUid" not in entry:
+                    # Route 3 time-only: must omit chapter coordinates and clear appId/installId
+                    if entry.get("appId") != "" or entry.get("installId") != "" or "chapterIdx" in entry or "chapterOffset" in entry:
+                        self._send_json(400, {"errcode": -400, "errmsg": "time-only batch leaked position"})
+                        return
+                else:
+                    _update_prog(entry)
+            self._send_json(200, {"succ": 1})
             return
 
         self._send_json(404, {"errcode": -404, "errmsg": f"Endpoint not found: {path}"})

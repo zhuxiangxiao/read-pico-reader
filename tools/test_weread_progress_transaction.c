@@ -11,7 +11,14 @@ static unsigned writes,fail_on,net;
 static bool armed;
 esp_err_t actual_write_json(const char *,const cJSON *);
 esp_err_t wr_write_json(const char *path,const cJSON *o){if(armed&&strstr(path,"progress.json")&&++writes==fail_on)return ESP_FAIL;return actual_write_json(path,o);}
-static esp_err_t request(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){(void)method;(void)headers;(void)body;(void)ctx;assert(strstr(url,"/book/read"));++net;*status=200;*out=strdup("{\"succ\":1}");*len=strlen(*out);return ESP_OK;}
+static esp_err_t request(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){
+    (void)method;(void)headers;(void)body;(void)ctx;
+    *status=200;
+    if(strstr(url,"/feature")){*out=strdup("{\"guest_token\":\"fixture_guest_token\"}");*len=strlen(*out);return ESP_OK;}
+    if(strstr(url,"/config")){*out=strdup("{\"config_token\":\"fixture_config_token\"}");*len=strlen(*out);return ESP_OK;}
+    assert(strstr(url,"/book/read")||strstr(url,"/book/batchUploadProgress"));
+    ++net;*out=strdup("{\"succ\":1}");*len=strlen(*out);return ESP_OK;
+}
 int main(int argc,char **argv){
     assert(argc==3);unsigned mode=(unsigned)strtoul(argv[2],NULL,10);
     assert(!setenv("WEREAD_STORAGE_ROOT",argv[1],1));assert(weread_auth_init(argv[1])==ESP_OK);

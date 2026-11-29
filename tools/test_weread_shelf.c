@@ -19,7 +19,7 @@
 #include <unistd.h>
 #include <time.h>
 
-static int mode, batches, calls, toc_mode,last_batch;
+static int mode, batches, calls, toc_mode;
 static char root[] = "/tmp/kiiko-weread-shelf-XXXXXX";
 
 #ifdef WEREAD_TEST_FAT_ROOT
@@ -36,50 +36,41 @@ static esp_err_t transport(const char *url, const char *method, const char *head
                           const char *body, char **out, size_t *len, int *status, void *ctx) {
     (void)ctx; (void)headers; ++calls; *status = 200;
     assert(strstr(url, "https://i.weread.qq.com/"));
-    if (strstr(url, "/shelf/syncbook")) {
-        assert(!strcmp(method, "POST")); ++batches;
-        if (mode == 3 && batches == 2) return ESP_ERR_TIMEOUT;
-        cJSON *req = cJSON_Parse(body), *ids = cJSON_GetObjectItem(req, "bookIds");
-        int n = cJSON_GetArraySize(ids);
-        last_batch=n;
-        assert(n > 0 && n <= 20 && cJSON_IsArray(cJSON_GetObjectItem(req, "albumIds")));
-        cJSON *r = cJSON_CreateObject(), *a = cJSON_AddArrayToObject(r, "books"), *v;
-        cJSON_ArrayForEach(v, ids) {
-            if((mode==7||mode==8)&&!strcmp(v->valuestring,"book_02"))continue;
-            cJSON *b = cJSON_CreateObject();
-            cJSON_AddStringToObject(b, "bookId", v->valuestring);
-            cJSON_AddStringToObject(b, "title", "一份真实 C 缓存");
-            cJSON_AddStringToObject(b, "format", mode==9&&!strcmp(v->valuestring,"book_02")?"audio":"epub");
-            cJSON_AddNumberToObject(b, "bookVersion", mode>=8?13:12);
-            cJSON_AddItemToArray(a, b);
-        }
-        *out = cJSON_PrintUnformatted(r); cJSON_Delete(r); cJSON_Delete(req);
+    if (strstr(url, "/book/info?")) {
+        assert(!strcmp(method, "GET")); ++batches;
+        if (mode == 3) return ESP_ERR_TIMEOUT;
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddStringToObject(r, "bookId", "C");
+        cJSON_AddStringToObject(r, "title", "单本刷新书");
+        cJSON_AddStringToObject(r, "format", "epub");
+        cJSON_AddNumberToObject(r, "version", 15);
+        *out = cJSON_PrintUnformatted(r); cJSON_Delete(r);
     } else if (strstr(url, "/shelf/sync?")) {
-        assert(!strcmp(method, "GET"));
+        assert(!strcmp(method, "GET") && strstr(url, "onlyBookid=") == NULL && strstr(url, "lectureSynckey=0"));
         if (mode == 1) {
-            assert(strstr(url, "synckey=100&onlyBookid=1"));
-            *out = reply("{\"synckey\":101,\"bookIds\":[\"C\"],\"bookProgress\":[{\"bookId\":\"C\",\"progress\":46,\"updateTime\":999}],\"removed\":[{\"bookId\":\"B\"}]}");
-        } else if (mode == 8 || mode == 9 || mode == 11) {
-            assert(strstr(url, mode==9||mode==11?"synckey=201&":"synckey=200&"));
-            *out=reply(mode==9?"{\"synckey\":202,\"bookIds\":[\"book_02\"]}":
-                "{\"synckey\":201,\"bookIds\":[\"book_02\",\"book_03\"]}");
-        } else if (mode == 2 || mode == 3 || mode==7 || mode==10) {
-            cJSON *r = cJSON_CreateObject(), *ids = cJSON_AddArrayToObject(r, "bookIds");
-            if(mode==10)assert(strstr(url,"synckey=200&"));
+            assert(strstr(url, "synckey=100"));
+            *out = reply("{\"synckey\":101,\"bookProgress\":[{\"bookId\":\"C\",\"progress\":46,\"updateTime\":999}],\"removed\":[\"B\"]}");
+        } else if (mode == 2 || mode == 3) {
+            if (mode == 3) return ESP_ERR_TIMEOUT;
+            cJSON *r = cJSON_CreateObject(), *arr = cJSON_AddArrayToObject(r, "books");
             for (int i = 0; i < 45; ++i) {
-                if(mode==10&&i==2)continue;
                 char id[32]; snprintf(id, sizeof(id), "book_%02d", i);
-                cJSON_AddItemToArray(ids, cJSON_CreateString(id));
+                cJSON *b = cJSON_CreateObject();
+                cJSON_AddStringToObject(b, "bookId", id);
+                cJSON_AddStringToObject(b, "title", "一份真实 C 缓存");
+                cJSON_AddStringToObject(b, "format", "epub");
+                cJSON_AddNumberToObject(b, "version", 12);
+                cJSON_AddItemToArray(arr, b);
             }
-            if(mode==10){cJSON *removed=cJSON_AddArrayToObject(r,"removed");cJSON_AddItemToArray(removed,cJSON_CreateString("book_02"));}
-            cJSON_AddNumberToObject(r, "synckey", mode==10?202:200);
+            cJSON_AddNumberToObject(r, "synckey", 200);
             *out = cJSON_PrintUnformatted(r); cJSON_Delete(r);
-        } else if (mode == 4) *out = reply("{\"synckey\":300,\"bookIds\":[\"../../escape\"]}");
+        } else if (mode == 4) *out = reply("{\"synckey\":300,\"books\":[{\"bookId\":\"../../escape\",\"format\":\"epub\"}]}");
         else if (mode == 5) *out = reply("{\"synckey\":300,\"books\":[]}");
         else if (mode == 6) *out = reply("{\"synckey\":301,\"books\":{}}");
+        else if (mode == 7) *out = reply("{\"errcode\":-10102}");
         else {
-        assert(strstr(url,"synckey=0")&&strstr(url,"lectureSynckey=0")&&strstr(url,"onlyBookid=1"));
-            *out = reply("{\"synckey\":100,\"books\":[{\"bookId\":\"A\",\"title\":\"甲\",\"format\":\"epub\",\"readUpdateTime\":2,\"bookVersion\":12},{\"bookId\":\"B\",\"title\":\"乙\",\"format\":\"txt\",\"readUpdateTime\":3},{\"bookId\":\"C\",\"title\":\"丙\",\"format\":\"epub\",\"readUpdateTime\":1},{\"bookId\":\"audio\",\"format\":\"audio\"},{\"bookId\":\"lecture\",\"title\":\"讲书\"}],\"lectureBooks\":[{\"bookId\":\"lecture\"}]}");
+            assert(strstr(url, "synckey=0") && strstr(url, "lectureSynckey=0"));
+            *out = reply("{\"synckey\":100,\"books\":[{\"bookId\":\"A\",\"title\":\"甲\",\"format\":\"epub\",\"readUpdateTime\":2,\"version\":12},{\"bookId\":\"B\",\"title\":\"乙\",\"format\":\"txt\",\"readUpdateTime\":3},{\"bookId\":\"C\",\"title\":\"丙\",\"format\":\"epub\",\"readUpdateTime\":1},{\"bookId\":\"audio\",\"format\":\"audio\"},{\"bookId\":\"MP_WXS_1\",\"format\":\"epub\"},{\"bookId\":\"lecture\",\"title\":\"讲书\",\"format\":\"epub\"}],\"lectureBooks\":[\"lecture\"]}");
         }
     } else if (strstr(url, "/book/chapterInfos")) {
         cJSON *req = cJSON_Parse(body);
@@ -120,58 +111,21 @@ int main(void) {
     assert(weread_cover_cache_path("A","../escape",cover_path,sizeof(cover_path))!=ESP_OK);
     weread_book_t book;
     assert(weread_shelf_get(0, &book) && !strcmp(book.book_id, "B"));
-    assert(!weread_shelf_find("audio", &book) && !weread_shelf_find("lecture", &book));
+    assert(!weread_shelf_find("audio", &book) && !weread_shelf_find("lecture", &book) && !weread_shelf_find("MP_WXS_1", &book));
     mode = 1; assert(weread_shelf_sync(false) == ESP_OK);
     assert(weread_shelf_count() == 2 && !weread_shelf_find("B", &book));
     assert(weread_shelf_get(0, &book) && !strcmp(book.book_id, "C") && book.progress == 46);
+    assert(weread_shelf_refresh_book("C") == ESP_OK && batches == 1);
+    assert(weread_shelf_find("C", &book) && book.book_version == 15);
     weread_shelf_clear(); int before = calls;
     assert(weread_shelf_load() == ESP_OK && calls == before && weread_shelf_synckey() == 101);
     mode = 4; assert(weread_shelf_sync(false) != ESP_OK && weread_shelf_synckey() == 101);
     mode = 6; assert(weread_shelf_sync(false) != ESP_OK && weread_shelf_count() == 2);
-    mode = 3; batches = 0; assert(weread_shelf_sync(true) == ESP_ERR_TIMEOUT);
-    assert(batches == 2 && weread_shelf_count() == 2 && weread_shelf_synckey() == 101);
-    mode = 2; batches = 0; assert(weread_shelf_sync(true) == ESP_OK);
-    assert(batches == 3 && weread_shelf_count() == 45);
-    weread_shelf_clear();batches=0;
-    assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_count()==6&&last_batch==6&&weread_shelf_sync_pending());
-    assert(weread_shelf_synckey()==200);
-    assert(!weread_shelf_cache_fresh((uint64_t)time(NULL)));
-    mode=3;assert(weread_shelf_sync_step(false)==ESP_ERR_TIMEOUT&&weread_shelf_count()==6);
-    assert(!weread_shelf_sync_pending()&&weread_shelf_load()==ESP_OK&&weread_shelf_count()==6);
-    // 中断后从已持久化原生游标取成员删除增量，保留成功详情。/ A restart applies native removal deltas and retains successful metadata.
-    mode=10;assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_count()>=6);
-    assert(!weread_shelf_find("book_02",&book));
-    while(weread_shelf_sync_pending())assert(weread_shelf_sync_step(false)==ESP_OK);
-    assert(weread_shelf_count()==44&&weread_shelf_synckey()==202);
-    weread_shelf_clear();assert(weread_shelf_load()==ESP_OK&&!weread_shelf_find("book_02",&book));
-    weread_shelf_clear();
-    mode=2;assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_count()==6);
-    assert(weread_shelf_sync_step(false)==ESP_OK&&weread_shelf_count()==26&&last_batch==20);
-    assert(weread_shelf_sync_step(false)==ESP_OK&&weread_shelf_count()==45&&!weread_shelf_sync_pending()&&weread_shelf_synckey()==200);
-    // 已有书详情遗漏也须重试其版本变更；原子接口回滚，渐进接口持久待补队列和原生游标。
-    // Atomic sync rolls back; staged sync commits the cursor together with the unresolved detail queue.
-    mode=8;assert(weread_shelf_sync(false)==ESP_ERR_INVALID_RESPONSE&&weread_shelf_synckey()==200);
-    assert(weread_shelf_find("book_03",&book)&&book.book_version==12);
-    assert(weread_shelf_sync_step(true)==ESP_OK&&!weread_shelf_sync_pending()&&weread_shelf_synckey()==201);
-    size_t done,total,skipped;weread_shelf_sync_progress(&done,&total,&skipped);
-    assert(done==2&&total==2&&skipped==1&&weread_shelf_find("book_02",&book)&&book.book_version==12);
-    assert(weread_shelf_find("book_03",&book)&&book.book_version==13);
-    weread_shelf_clear();assert(weread_shelf_load()==ESP_OK&&weread_shelf_synckey()==201);
-    mode=11;assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_synckey()==201);
-    assert(weread_shelf_find("book_02",&book)&&book.book_version==13);
-    // 明确返回audio不是遗漏，可移除旧书并提交游标。/ An explicit audio result is not omitted: remove the old book and commit the cursor.
-    mode=9;assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_synckey()==202);
-    weread_shelf_sync_progress(&done,&total,&skipped);
-    assert(skipped==0&&weread_shelf_count()==44&&!weread_shelf_find("book_02",&book));
-    mode=2;assert(weread_shelf_sync(true)==ESP_OK&&weread_shelf_count()==45);
-    mode=7;assert(weread_shelf_sync(true)==ESP_ERR_INVALID_RESPONSE&&weread_shelf_count()==45);
-    weread_shelf_clear();assert(weread_shelf_sync_step(true)==ESP_OK&&weread_shelf_count()==5);
-    while(weread_shelf_sync_pending())assert(weread_shelf_sync_step(false)==ESP_OK);
-    weread_shelf_sync_progress(&done,&total,&skipped);
-    assert(weread_shelf_count()==44&&done==45&&total==45&&skipped==1&&weread_shelf_synckey()==200);
-    assert(weread_shelf_cache_fresh((uint64_t)time(NULL)));
-    assert(!weread_shelf_cache_fresh((uint64_t)time(NULL)+301));
-    mode=2;assert(weread_shelf_sync(true)==ESP_OK&&weread_shelf_count()==45);
+    mode = 7; assert(weread_shelf_sync(false) == ESP_ERR_TIMEOUT && weread_shelf_count() == 2);
+    mode = 3; assert(weread_shelf_sync(true) == ESP_ERR_TIMEOUT);
+    assert(weread_shelf_count() == 2 && weread_shelf_synckey() == 101);
+    mode = 2; assert(weread_shelf_sync(true) == ESP_OK);
+    assert(weread_shelf_count() == 45 && !weread_shelf_sync_pending());
     char tmp[512]; snprintf(tmp, sizeof(tmp), "%s/shelf.json.tmp", root); assert(!mkdir(tmp, 0700));
     mode = 5; assert(weread_shelf_sync(true) != ESP_OK && weread_shelf_count() == 45);
     assert(!rmdir(tmp)); assert(weread_shelf_load() == ESP_OK && weread_shelf_count() == 45);

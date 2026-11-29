@@ -2,8 +2,8 @@
 """Tier 1 Feature Coverage: Progress Sync & Wi-Fi Lifecycle (R5)
 
 Covers:
-- Feature 30: Fetch Cloud Progress (GET /book/getProgress, parsing chapterUid/progress, web fallback, position update, new book default)
-- Feature 31: Report Reading Progress & Signature (POST /book/read payload, web signed fallback b/s, MD5 signature, synckey update, failure handling)
+- Feature 30: Fetch Cloud Progress (GET /book/info & GET /book/getProgress, parsing chapterUid/progress, position update, new book default)
+- Feature 31: Report Reading Progress & E-Ink 2.1.2 Signatures (/feature, /config, signed POST /book/read & /book/batchUploadProgress, synckey update, failure handling)
 - Feature 32: Progress Throttling & Immediate Triggers (60s throttling, 10-page trigger, chapter switch trigger, book exit trigger, sleep trigger)
 - Feature 33: Offline Progress Conflict Resolution (divergence detection, prompt condition, Keep Local choice, Use Cloud choice, silent match)
 - Feature 34: Dirty Flag Marking & Reconnect Retry (network error sets dirty, disk persistence, Wi-Fi reconnect retry, clear dirty, coalescing)
@@ -107,13 +107,13 @@ def test_f30_get_progress_attributes():
 
 
 def test_f30_get_progress_web_fallback():
-    """Verify client falls back to /web/book/getProgress if primary endpoint is unavailable."""
+    """Verify authoritative GET /book/info?bookId=...&myzy=1 pairs with /book/getProgress."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/book/getProgress": {"status": 503, "body": {"errcode": 503}}}})
-    status, _, body = api_request("GET", "/web/book/getProgress?bookId=test_book_101")
+    status, _, body = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data["bookId"] == "test_book_101"
+    assert data["bookVersion"] >= 100
 
 
 def test_f30_get_progress_updates_local_position():
@@ -128,65 +128,97 @@ def test_f30_get_progress_updates_local_position():
 
 
 def test_f30_get_progress_new_book_default():
-    """Verify newly opened book with no server progress defaults to 0."""
+    """Verify newly opened book with no server progress defaults to unread (chapterUid=0, progress=0)."""
     reset_mock_state()
     status, _, body = api_request("GET", "/book/getProgress?bookId=brand_new_book_999")
     assert status == 200
     data = json.loads(body.decode("utf-8"))["book"]
     assert data["progress"] == 0
-    assert data["chapterUid"] == 1
+    assert data["chapterUid"] == 0
 
 
 # ==============================================================================
-# Feature 31: Report Reading Progress (POST /book/read) & Signature
+# Feature 31: Report Reading Progress (POST /book/read & /book/batchUploadProgress)
 # ==============================================================================
+
+def _signed_eink_read_payload(guest_token: str, vid: str = "12345678", reading_time: int = 0, include_pos: bool = True) -> dict:
+    dev = "eink_boox_01"
+    ts = int(time.time())
+    rnd = 987654
+    app_id = dev if include_pos else ""
+    install_id = "mock_install_01" if include_pos else ""
+    hours = []
+    parts = [vid, dev, app_id, "test_book_101", "0", "+08:00", str(reading_time), "0"]
+    if reading_time > 0:
+        h_ts = ts - (ts % 3600)
+        hours.append({"startOfHour": h_ts, "timeZone": "+08:00", "readingTime": reading_time, "ttsTime": 0})
+        parts.append(f"{h_ts}_+08:00_{reading_time}_0")
+    sig = weread_mock_server.eink_sign([guest_token, str(rnd), str(ts), "_".join(parts)])
+    body = {
+        "appId": app_id,
+        "bookId": "test_book_101",
+        "bookVersion": 100,
+        "readingTime": reading_time,
+        "risk": 0,
+        "recordCreateTimeZone": "+08:00",
+        "hours": hours,
+        "deviceId": dev,
+        "installId": install_id,
+        "timestamp": ts,
+        "random": rnd,
+        "signature": sig,
+    }
+    if include_pos:
+        body.update({"chapterUid": 2, "chapterIdx": 2, "chapterOffset": 150, "progress": 35})
+    return body
+
 
 def test_f31_post_read_payload():
-    """Verify POST /book/read sends bookId, chapterUid, chapterOffset, progress, timestamp."""
+    """Verify signed POST /book/read succeeds with E-Ink 2.1.2 guest_token signature."""
     reset_mock_state()
-    payload = {
-        "bookId": "test_book_101",
-        "chapterUid": 2,
-        "chapterOffset": 150,
-        "progress": 35,
-        "timestamp": int(time.time()),
-    }
-    status, _, body = api_request("POST", "/book/read", payload)
+    _, _, fbody = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fbody.decode("utf-8"))["feature"]["guest_token"]
+    payload = _signed_eink_read_payload(gt)
+    status, _, body = api_request("POST", "/book/read", payload, headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data.get("succ") == 1
 
 
 def test_f31_post_read_web_signed_fallback():
-    """Verify fallback to /web/book/read with signed payload containing 'b' and 's' fields."""
+    """Verify signed POST /book/batchUploadProgress handles Route 2 position+time and Route 3 time-only."""
     reset_mock_state()
-    raw_body = json.dumps({"bookId": "test_book_101", "progress": 50})
-    # Compute signature
-    sig = hashlib.md5((raw_body + "weread_secret_salt").encode("utf-8")).hexdigest()
-    web_payload = {"b": raw_body, "s": sig}
+    _, _, fbody = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fbody.decode("utf-8"))["feature"]["guest_token"]
+    _, _, cbody = api_request("GET", "/config?token=1")
+    ct = json.loads(cbody.decode("utf-8"))["token"]
 
-    status, _, body = api_request("POST", "/web/book/read", web_payload)
+    entry = _signed_eink_read_payload(gt, reading_time=12, include_pos=False)
+    entry["isResendReadingInfo"] = 1
+    ts, rnd = entry["timestamp"], entry["random"]
+    outer_sig = hashlib.sha256(f"{ts}{ct}{rnd}".encode("utf-8")).hexdigest()
+    batch_payload = {"timestamp": ts, "random": rnd, "signature": outer_sig, "books": [entry]}
+    status, _, body = api_request("POST", "/book/batchUploadProgress", batch_payload, headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    assert data.get("succ") == 1
+    assert json.loads(body.decode("utf-8")).get("succ") == 1
 
 
 def test_f31_web_read_signature_construction():
-    """Verify MD5 signature generation for web read body."""
-    book_id = "test_book_101"
-    chapter_uid = 1
-    progress = 20
-    ts = 1700000000
-    raw = f"{book_id}:{chapter_uid}:{progress}:{ts}"
-    expected_md5 = hashlib.md5(raw.encode("utf-8")).hexdigest()
-    assert len(expected_md5) == 32
-    assert all(c in "0123456789abcdef" for c in expected_md5)
+    """Verify E-Ink 2.1.2 REMAP + double SHA-256 signature returns deterministic 64-hex digest."""
+    sig1 = weread_mock_server.eink_sign(["gt_token", "12345", "1700000000", "12345678_dev_dev_test_book_101_0_+08:00_0_0"])
+    sig2 = weread_mock_server.eink_sign(["gt_token", "12345", "1700000000", "12345678_dev_dev_test_book_101_0_+08:00_0_0"])
+    assert sig1 == sig2
+    assert len(sig1) == 64
+    assert all(c in "0123456789abcdef" for c in sig1)
 
 
 def test_f31_read_progress_updates_synckey():
-    """Verify successful progress report returns and updates synckey."""
+    """Verify successful signed /book/read returns and updates synckey."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 10})
+    _, _, fbody = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fbody.decode("utf-8"))["feature"]["guest_token"]
+    payload = _signed_eink_read_payload(gt)
+    status, _, body = api_request("POST", "/book/read", payload, headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert "synckey" in data
@@ -196,8 +228,11 @@ def test_f31_read_progress_updates_synckey():
 def test_f31_post_read_server_error_handling():
     """Verify client handles server error during progress report."""
     reset_mock_state()
+    _, _, fbody = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fbody.decode("utf-8"))["feature"]["guest_token"]
+    payload = _signed_eink_read_payload(gt)
     set_mock_state({"endpoint_errors": {"/book/read": {"status": 500, "body": {"errcode": -500, "errmsg": "Failed to record"}}}})
-    status, _, body = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 10})
+    status, _, body = api_request("POST", "/book/read", payload, headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 500
     data = json.loads(body.decode("utf-8"))
     assert data["errcode"] == -500

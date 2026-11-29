@@ -39,9 +39,8 @@ void weread_client_set_cancel(weread_cancel_fn fn, void *ctx);
 bool weread_client_cancelled(void);
 /// 非阻塞中断自有socket；调用方先设置取消查询，正在清理时不等待句柄锁。/ Abort the owned socket without blocking; set cancellation first and do not wait on cleanup.
 void weread_client_abort_active(void);
-/// 仅最近一次受信任登录响应的指定Cookie，下一次请求即擦除。/ Selected cookies from the last trusted login response; erased at the next request.
-void weread_client_forget_login_cookies(void);
-bool weread_client_login_cookie(const char *key, char *out, size_t cap);
+/// 查询当前是否注入了宿主自定义传输回调。/ Check whether a custom mock transport callback is installed.
+bool weread_client_has_custom_transport(void);
 typedef esp_err_t (*weread_network_fn)(void *ctx);
 void weread_client_set_network(weread_network_fn fn, void *ctx);
 /// 返回0沿用请求默认等待；正数缩短截止时间，扫码长轮询仍可即时取消。/ Zero retains the request default; positive values cap its deadline. QR long polls remain cancellable.
@@ -75,6 +74,12 @@ void weread_client_report_download_progress(uint64_t bytes, bool done);
 /// 下载到调用方的空暂存文件；返回前不关闭文件。/ Download into caller-owned empty staging; leave it open on return.
 esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
     weread_cancel_fn cancel, void *ctx, weread_download_info_t *info);
+/// 优先将小归档收进内存；超出 mem_limit 或遇大包时才懒回调 open_spill 落盘。
+/// Buffer small downloads in memory first; lazily invoke open_spill only when exceeding mem_limit.
+typedef FILE *(*weread_spill_open_fn)(void *ctx);
+esp_err_t weread_client_download_buffered(const char *url, uint8_t **mem_out, size_t *mem_len, size_t mem_limit,
+    FILE **spill_file_io, weread_spill_open_fn open_spill, void *spill_ctx, size_t total_limit,
+    weread_cancel_fn cancel, void *ctx, weread_download_info_t *info);
 
 /**
  * @brief Check whether an outbound URL is a trusted WeRead endpoint.
@@ -107,6 +112,8 @@ void weread_client_strip_sensitive_headers(const char *url, const char *in_heade
  * @return const char* Pointer to base URL string.
  */
 const char *weread_client_get_base_url(void);
+const char *weread_client_get_wx_open_base_url(void);
+const char *weread_client_get_wx_long_base_url(void);
 /// RFC 3986 查询值与 Cookie 百分号编码。/ RFC 3986 percent encoding for query/cookie values.
 bool weread_client_url_encode(const char *text, char *out, size_t cap);
 
@@ -149,7 +156,7 @@ esp_err_t weread_client_request(
 esp_err_t weread_client_request_snapshot(const char *url, const char *method,
     const char *custom_headers, const char *body, char **out_resp, size_t *out_len, int *out_status);
 typedef struct {
-    char root[256],vid[WEREAD_VID_MAX_LEN],token[WEREAD_TOKEN_MAX_LEN],refresh[WEREAD_TOKEN_MAX_LEN],device[WEREAD_DEVICE_ID_MAX_LEN];
+    char root[256],vid[WEREAD_VID_MAX_LEN],token[WEREAD_TOKEN_MAX_LEN],refresh[WEREAD_TOKEN_MAX_LEN],device[WEREAD_DEVICE_ID_MAX_LEN],install[WEREAD_DEVICE_ID_MAX_LEN];
 } weread_client_identity_t;
 /// 跨多个请求绑定同一身份；捕获与请求构造均在短服务锁内完成。/ Bind multiple requests to one identity using short locked capture/construction.
 bool weread_client_identity_get(weread_client_identity_t *out);

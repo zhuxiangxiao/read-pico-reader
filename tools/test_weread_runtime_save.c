@@ -19,17 +19,27 @@ static unsigned progress_posts;
 static unsigned progress_reads,note_jobs,report_jobs;
 static uint32_t cloud_uid=11,cloud_index=1,cloud_offset,cloud_percent;
 static esp_err_t counted_request(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){
-    if(strstr(url,"/shelf/syncbook")){
-        ++progress_reads;char text[1024];
-        snprintf(text,sizeof(text),"{\"books\":[{\"bookId\":\"window_book\",\"bookVersion\":%u}],\"bookProgress\":[{\"bookId\":\"window_book\",\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":%u,\"progress\":%u}]}",server_version,cloud_uid,cloud_index,cloud_offset,cloud_percent);
+    if(strstr(url,"/book/info")){
+        ++progress_reads;char text[512];
+        snprintf(text,sizeof(text),"{\"bookId\":\"window_book\",\"bookVersion\":%u}",server_version);
         *out=strdup(text);assert(*out);*len=strlen(text);*status=200;return ESP_OK;
     }
-    if(strstr(url,"/book/read")){
+    if(strstr(url,"/book/getProgress")){
+        char text[512];
+        snprintf(text,sizeof(text),"{\"bookId\":\"window_book\",\"book\":{\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":%u,\"progress\":%u}}",cloud_uid,cloud_index,cloud_offset,cloud_percent);
+        *out=strdup(text);assert(*out);*len=strlen(text);*status=200;return ESP_OK;
+    }
+    if(strstr(url,"/book/read")||strstr(url,"/book/batchUploadProgress")){
         ++progress_posts;cJSON *json=cJSON_Parse(body);assert(json);
-        cloud_uid=(uint32_t)cJSON_GetObjectItemCaseSensitive(json,"chapterUid")->valuedouble;
-        cloud_index=(uint32_t)cJSON_GetObjectItemCaseSensitive(json,"chapterIdx")->valuedouble;
-        cloud_offset=(uint32_t)cJSON_GetObjectItemCaseSensitive(json,"chapterOffset")->valuedouble;
-        cloud_percent=(uint32_t)cJSON_GetObjectItemCaseSensitive(json,"progress")->valuedouble;cJSON_Delete(json);
+        cJSON *entry=cJSON_GetObjectItemCaseSensitive(json,"books")?cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(json,"books"),0):json;
+        if(cJSON_HasObjectItem(entry,"chapterUid")){
+            cloud_uid=(uint32_t)cJSON_GetObjectItemCaseSensitive(entry,"chapterUid")->valuedouble;
+            cloud_index=(uint32_t)cJSON_GetObjectItemCaseSensitive(entry,"chapterIdx")->valuedouble;
+            cloud_offset=(uint32_t)cJSON_GetObjectItemCaseSensitive(entry,"chapterOffset")->valuedouble;
+            cJSON *pr=cJSON_GetObjectItemCaseSensitive(entry,"progress");
+            if(pr)cloud_percent=(uint32_t)pr->valuedouble;
+        }
+        cJSON_Delete(json);
     }
     return request(url,method,headers,body,out,len,status,ctx);
 }
@@ -110,7 +120,9 @@ int main(int argc,char **argv){
     uint32_t raw=0;assert(book_weread_map(0,true,4,&raw)==ESP_OK);
     if(!strncmp(mode,"throttle-",9)){test_throttle(mode,&text);return 0;}
     weread_reader_navigated("weread://window_book",0,4,17,text.utf8+4);
-    char block[1024];snprintf(block,sizeof(block),"%s/cache/window_book/progress.json.tmp",argv[1]);
+    char pdir[1024];snprintf(pdir,sizeof(pdir),"%s/cache/window_book/P",argv[1]);
+    (void)mkdir(pdir,0700);
+    char block[1024];snprintf(block,sizeof(block),"%s/cache/window_book/P/progress.json.tmp",argv[1]);
     assert(!mkdir(block,0700));
     weread_progress_t old;assert(weread_progress_load("window_book",&old)==ESP_OK);
     if(rescue_mode){

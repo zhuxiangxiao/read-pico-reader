@@ -65,10 +65,16 @@ static esp_err_t http_transport(const char *url, const char *method, const char 
         snprintf(text, sizeof(text),
             "{\"data\":[{\"bookId\":\"decouple_book\",\"synckey\":1,\"clearAll\":1,\"bookVersion\":100,\"updated\":[%s],\"removed\":[]}]}",
             items);
-    } else if (strstr(url, "/shelf/syncbook")) {
+    } else if (strstr(url, "/book/info")) {
+        snprintf(text, sizeof(text), "{\"bookId\":\"decouple_book\",\"bookVersion\":100}");
+    } else if (strstr(url, "/book/getProgress")) {
         snprintf(text, sizeof(text),
-            "{\"books\":[{\"bookId\":\"decouple_book\",\"bookVersion\":100}],\"bookProgress\":[{\"bookId\":\"decouple_book\",\"chapterUid\":10,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0}]}");
-    } else if (strstr(url, "/book/read")) {
+            "{\"bookId\":\"decouple_book\",\"book\":{\"chapterUid\":10,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0}}");
+    } else if (strstr(url, "/feature")) {
+        snprintf(text, sizeof(text), "{\"feature\":{\"guest_token\":\"dec_gt\"}}");
+    } else if (strstr(url, "/config")) {
+        snprintf(text, sizeof(text), "{\"token\":\"dec_ct\"}");
+    } else if (strstr(url, "/book/read") || strstr(url, "/book/batchUploadProgress")) {
         atomic_store(&s_note_entered, true);
         unsigned delay = atomic_load(&s_slow_note_ms);
         for (unsigned waited = 0; waited < delay; waited += 10) usleep(10000);

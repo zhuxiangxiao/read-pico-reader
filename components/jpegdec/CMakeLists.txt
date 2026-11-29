@@ -29,3 +29,6 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-error=pointer-to-int-cast
     -Wno-error=shift-negative-value
 )
+if(NOT KIIKO_BOARD_METALIO47)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -Os)
+endif()

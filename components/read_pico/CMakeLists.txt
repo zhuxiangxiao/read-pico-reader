@@ -33,5 +33,13 @@ idf_component_register(
     # 代码引用它，不整包链接的话这个目标文件会被丢掉，覆盖就不生效。
     WHOLE_ARCHIVE
 )
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+    foreach(pico_cold_src IN LISTS kiiko_selected_sources)
+        get_filename_component(pico_cold_name "${pico_cold_src}" NAME)
+        if(pico_cold_name MATCHES "^(read_pico_buzzer|buzzer_score)\\.c$")
+            set_source_files_properties("${pico_cold_src}" PROPERTIES COMPILE_OPTIONS "-Oz;-fno-inline-small-functions;-Wno-error=format-truncation")
+        endif()
+    endforeach()
+endif()
 
 endif()

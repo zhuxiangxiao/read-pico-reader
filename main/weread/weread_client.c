@@ -114,8 +114,8 @@ void weread_client_set_timeout_budget(weread_timeout_fn fn, void *ctx) { s_timeo
 static int request_default_timeout_ms(const char *url) {
     const char *authority=strstr(url,"://");
     const char *path=authority?strchr(authority+3,'/'):NULL;
-    // 实际扫码接口长轮询约55秒；普通API仍使用15秒。/ The real QR endpoint long-polls for about55s; ordinary APIs retain15s.
-    return path&&!strncmp(path,"/web/getlogininfo",17)&&(path[17]==0||path[17]=='?')?65000:15000;
+    // 微信扫码长轮询需要更长等待窗；普通API仍使用15秒。/ The WeChat QR long-poll needs a longer wait window; ordinary APIs retain15s.
+    return path&&!strncmp(path,"/connect/l/qrconnect",20)&&(path[20]==0||path[20]=='?')?65000:15000;
 }
 static int request_timeout_ms(const char *url) {
     int ms=request_default_timeout_ms(url);
@@ -157,12 +157,32 @@ void weread_client_set_transport(weread_http_transport_fn transport, void *user_
     s_transport_user_ctx = user_ctx;
 }
 
+bool weread_client_has_custom_transport(void) {
+    return s_transport != NULL;
+}
+
 const char *weread_client_get_base_url(void) {
     const char *env_base = getenv("WEREAD_API_BASE");
     if (env_base && env_base[0] != '\0') {
         return env_base;
     }
     return WEREAD_API_BASE_DEFAULT;
+}
+
+const char *weread_client_get_wx_open_base_url(void) {
+#if !defined(ESP_PLATFORM)
+    const char *env_base = getenv("WEREAD_WX_OPEN_BASE");
+    if (env_base && env_base[0] != '\0') return env_base;
+#endif
+    return WEREAD_WX_OPEN_BASE_DEFAULT;
+}
+
+const char *weread_client_get_wx_long_base_url(void) {
+#if !defined(ESP_PLATFORM)
+    const char *env_base = getenv("WEREAD_WX_LONG_BASE");
+    if (env_base && env_base[0] != '\0') return env_base;
+#endif
+    return WEREAD_WX_LONG_BASE_DEFAULT;
 }
 
 bool weread_client_url_encode(const char *text, char *out, size_t cap) {
@@ -206,6 +226,26 @@ static bool is_sensitive_header_name(const char *key, size_t len) {
         return true;
     }
     return false;
+}
+
+static bool path_matches_prefix(const char *path, const char *prefix) {
+    if (!path || !prefix) return false;
+    size_t len = strlen(prefix);
+    return !strncmp(path, prefix, len) && (path[len] == 0 || path[len] == '?' || path[len] == '/');
+}
+
+static bool is_unauth_eink_url(const char *url) {
+    const char *scheme_end = url ? strstr(url, "://") : NULL;
+    const char *path = scheme_end ? strchr(scheme_end + 3, '/') : NULL;
+    return path_matches_prefix(path, "/wxticket") || path_matches_prefix(path, "/login");
+}
+
+static bool is_wechat_oauth_url(const char *url) {
+    if (!url || strpbrk(url, "\r\n\\")) return false;
+    const char *scheme_end = strstr(url, "://");
+    if (!scheme_end) return false;
+    const char *path = strchr(scheme_end + 3, '/');
+    return path_matches_prefix(path, "/connect/sdk/qrconnect") || path_matches_prefix(path, "/connect/l/qrconnect");
 }
 
 bool weread_client_is_trusted_url(const char *url) {
@@ -297,13 +337,13 @@ bool weread_client_is_trusted_url(const char *url) {
     host[host_len] = '\0';
 
 #if !defined(ESP_PLATFORM)
-    // Loopback test exemption
+    // Loopback test exemption (never trust WeChat OAuth QR paths with WeRead credentials)
     if (strcasecmp(host, "127.0.0.1") == 0 ||
         strcasecmp(host, "localhost") == 0 ||
         strcasecmp(host, "[::1]") == 0) {
+        if (is_wechat_oauth_url(url)) return false;
         return is_https || is_http;
     }
-
 #endif
 
     // All external targets MUST be HTTPS
@@ -311,17 +351,10 @@ bool weread_client_is_trusted_url(const char *url) {
         return false;
     }
 
-    // Exact match for "qq.com"
-    if (strcasecmp(host, "qq.com") == 0) {
-        return true;
-    }
-
-    // Suffix match for "*.qq.com"
-    if (host_len > 7 && strcasecmp(host + host_len - 7, ".qq.com") == 0) {
-        return true;
-    }
-
-    return false;
+    // 仅信任微信读书 E-Ink 官方域，防止 *.qq.com（如 open.weixin.qq.com）携带凭据。
+    // Only trust official WeRead E-Ink hosts so *.qq.com (e.g. open.weixin.qq.com) never receives WeRead credentials.
+    return strcasecmp(host, "i.weread.qq.com") == 0 ||
+           strcasecmp(host, "res.weread.qq.com") == 0;
 }
 
 void weread_client_strip_sensitive_headers(const char *url, const char *in_headers, char *out_headers, size_t out_cap) {
@@ -333,8 +366,8 @@ void weread_client_strip_sensitive_headers(const char *url, const char *in_heade
         return;
     }
 
-    // If trusted URL, keep all headers intact
-    if (weread_client_is_trusted_url(url)) {
+    // If trusted authenticated URL, keep all headers intact
+    if (weread_client_is_trusted_url(url) && !is_unauth_eink_url(url)) {
         size_t len = strlen(in_headers);
         if (len >= out_cap) {
             len = out_cap - 1;
@@ -415,41 +448,6 @@ void weread_client_strip_sensitive_headers(const char *url, const char *in_heade
     }
 }
 
-static WR_EXT_BSS struct { char vid[WEREAD_VID_MAX_LEN], token[WEREAD_TOKEN_MAX_LEN], refresh[WEREAD_TOKEN_MAX_LEN]; } s_login_cookies;
-void weread_client_forget_login_cookies(void) { weread_secure_zero(&s_login_cookies,sizeof(s_login_cookies)); }
-bool weread_client_login_cookie(const char *key, char *out, size_t cap) {
-    const char *v = !strcmp(key,"wr_vid") ? s_login_cookies.vid : !strcmp(key,"wr_skey") ? s_login_cookies.token : !strcmp(key,"wr_rt") ? s_login_cookies.refresh : "";
-    if (!*v || strlen(v) >= cap) return false;
-    memcpy(out,v,strlen(v)+1);return true;
-}
-#if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
-static int hex_digit(unsigned char c) {
-    return c >= '0' && c <= '9' ? c-'0' : c >= 'a' && c <= 'f' ? c-'a'+10 : c >= 'A' && c <= 'F' ? c-'A'+10 : -1;
-}
-static esp_err_t login_header(esp_http_client_event_t *event) {
-    if (!*(bool *)event->user_data || event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key ||
-        !event->header_value || strcasecmp(event->header_key,"Set-Cookie")) return ESP_OK;
-    const char *p=event->header_value;
-    while (*p) {
-        while (*p == ' ' || *p == ';' || *p == ',') ++p;
-        const char *start=p;while (*p && *p != '=' && *p != ';' && *p != ',') ++p;
-        size_t keylen=(size_t)(p-start); if (*p != '=') { if (*p) ++p;continue; } ++p;
-        char *dst=NULL;size_t cap=0;
-        if (keylen==6 && !memcmp(start,"wr_vid",6)) {dst=s_login_cookies.vid;cap=sizeof(s_login_cookies.vid);}
-        if (keylen==7 && !memcmp(start,"wr_skey",7)) {dst=s_login_cookies.token;cap=sizeof(s_login_cookies.token);}
-        if (keylen==5 && !memcmp(start,"wr_rt",5)) {dst=s_login_cookies.refresh;cap=sizeof(s_login_cookies.refresh);}
-        size_t used=0;bool valid=true;
-        while (*p && *p != ';' && *p != ',') {
-            unsigned char c=(unsigned char)*p++;
-            if(c=='%' && p[0] && p[1] && hex_digit(p[0])>=0 && hex_digit(p[1])>=0){c=(unsigned char)(hex_digit(p[0])*16+hex_digit(p[1]));p+=2;}
-            if (c <= 32 || c >= 127 || c == ';' || c == ',') valid=false;
-            if(dst && used+1<cap)dst[used++]=(char)c;else if(dst)valid=false;
-        }
-        if(dst)dst[valid?used:0]=0;
-    }
-    return ESP_OK;
-}
-#endif
 static uint64_t client_now_ms(void) {
 #if defined(ESP_PLATFORM)
     return (uint64_t)esp_timer_get_time()/1000;
@@ -500,11 +498,11 @@ static bool http_pool_peer(const char *host, int port, char peer[48]) {
 #if defined(ESP_PLATFORM)
 static bool http_pool_eligible(const char *url) {
     if (!weread_client_is_trusted_url(url)) return false;
+    if (is_unauth_eink_url(url)) return false;
     const char *auth = strstr(url, "://");
     const char *path = auth ? strchr(auth + 3, '/') : NULL;
     if (!path) return true;
-    if (!strncmp(path, "/weblogin", 9) && (path[9] == 0 || path[9] == '?')) return false;
-    if (!strncmp(path, "/web/getlogininfo", 17) && (path[17] == 0 || path[17] == '?')) return false;
+    if (path_matches_prefix(path, "/connect/l/qrconnect")) return false;
     return true;
 }
 static esp_http_client_handle_t http_pool_take(const char *url, http_poll_t *poll, http_event_handle_cb cb, void *cb_ctx) {
@@ -538,8 +536,8 @@ static esp_http_client_handle_t http_pool_take(const char *url, http_poll_t *pol
     if (err != ESP_OK) { http_cleanup(client); return NULL; }
     static const char *const k_clear_hdrs[] = {
         "Content-Type", "Content-Length", "Transfer-Encoding", "Accept",
-        "Cookie", "Authorization", "vid", "accessToken", "Origin",
-        "Referer", "User-Agent", "CLIENT_TYPE", "X-Is-Serverside", "fingerprint"
+        "Cookie", "Authorization", "vid", "accessToken", "baseapi",
+        "appver", "basever", "osver", "channelId", "User-Agent"
     };
     for (size_t i = 0; i < sizeof(k_clear_hdrs) / sizeof(*k_clear_hdrs); ++i)
         (void)esp_http_client_delete_header(client, k_clear_hdrs[i]);
@@ -617,7 +615,7 @@ __attribute__((noinline)) static esp_err_t apply_headers(esp_http_client_handle_
 static void request_timing(const char *url,const uint64_t phase[7],esp_err_t result,int status,size_t bytes,bool reused) {
     static unsigned sequence,native,web,auth;
     const char *base=weread_client_get_base_url();
-    unsigned route=strstr(url,"/weblogin")?3:!strncmp(url,base,strlen(base))?1:2;
+    unsigned route=is_unauth_eink_url(url)||is_wechat_oauth_url(url)?3:!strncmp(url,base,strlen(base))?1:2;
     if(route==1)++native;else if(route==3)++auth;else ++web;
     // connect包含DNS/TCP/TLS；不要把SDK一次连接事件解释成三个独立指标。
     // Connect includes DNS/TCP/TLS; one SDK event cannot separate those stages.
@@ -638,7 +636,6 @@ static esp_err_t weread_client_dispatch_raw(
     bool background
 ) {
     uint64_t phase[7]={client_now_ms(),0,0,0,0,0,0};
-    weread_secure_zero(&s_login_cookies,sizeof(s_login_cookies));
     if (weread_client_cancelled()) return ESP_ERR_INVALID_STATE;
     if (s_network) { esp_err_t ready = s_network(s_network_ctx); if (ready != ESP_OK) {
         ESP_LOGW("weread", "network preparation failed result=%d", (int)ready); return ready;
@@ -653,13 +650,6 @@ static esp_err_t weread_client_dispatch_raw(
     esp_err_t prepared=http_poll_prepare(url,background,NULL,NULL,&poll);
     if(prepared!=ESP_OK)return prepared;
     if(poll)phase[2]=client_now_ms();
-    const char *authority_end=strstr(url,"://");
-    const char *url_path=authority_end?strchr(authority_end+3,'/'):NULL;
-    bool login = weread_client_is_trusted_url(url) && url_path && !strncmp(url_path,"/weblogin",9) &&
-        (url_path[9] == 0 || url_path[9] == '?');
-#if !defined(ESP_PLATFORM)
-    if (url_path && !strncmp(url_path,"/weblogin",9) && !strncmp(url,"http://127.0.0.1:",17)) login=true;
-#endif
     // 轮询传输仅由worker关闭，避免SDK内部重连与跨线程shutdown的fd复用竞态。
     // The polling worker owns close/reconnect; cancellation polls avoid cross-thread fd reuse races.
 #if defined(ESP_PLATFORM)
@@ -673,14 +663,13 @@ static esp_err_t weread_client_dispatch_raw(
     for (unsigned reuse_try = 0; reuse_try < 2; ++reuse_try) {
 #if defined(ESP_PLATFORM)
         if (reuse_try == 0) {
-            client = http_pool_take(url, poll, login_header, &login);
+            client = http_pool_take(url, poll, NULL, NULL);
             reused = (client != NULL);
         }
 #endif
         if (!client) {
             if (reuse_try > 0 && poll) {
                 http_poll_reset(poll);
-                weread_secure_zero(&s_login_cookies, sizeof(s_login_cookies));
             }
             esp_http_client_config_t config = {
                 .url = url,
@@ -690,7 +679,6 @@ static esp_err_t weread_client_dispatch_raw(
                 .keep_alive_enable = true,
                 .buffer_size = 2048,
                 .buffer_size_tx = 2048,
-                .event_handler = login_header, .user_data = &login,
             };
             http_poll_config(poll,&config);
             client = esp_http_client_init(&config);
@@ -795,8 +783,13 @@ static bool request_headers(const char *url, const char *custom_headers, char fi
     if(!combined)return false;
     combined[0] = '\0';
 
-    // If authenticated, inject session credentials if not already in custom_headers
-    {
+    bool trusted = weread_client_is_trusted_url(url);
+    bool unauth = is_unauth_eink_url(url);
+    bool eink_or_oauth = trusted || is_wechat_oauth_url(url);
+
+    // 仅对受信任 E-Ink 业务端点注入 vid 与 accessToken；/wxticket、/login 及微信 OAuth 不携带凭据。
+    // Inject only vid & accessToken on authenticated trusted E-Ink endpoints; /wxticket, /login and WeChat OAuth receive no credentials.
+    if (trusted && !unauth) {
         WR_GUARD;
         const weread_auth_session_t *sess = weread_auth_get_current_session();
         if (sess && weread_auth_is_authenticated()) {
@@ -808,14 +801,6 @@ static bool request_headers(const char *url, const char *custom_headers, char fi
                 size_t cur = strlen(combined);
                 snprintf(combined + cur, 4096 - cur, "accessToken: %s\r\n", sess->access_token);
             }
-            if (!custom_headers || strstr(custom_headers, "Cookie:") == NULL) {
-                char refresh[WEREAD_TOKEN_MAX_LEN * 3];
-                weread_client_url_encode(sess->refresh_token, refresh, sizeof(refresh));
-                size_t cur = strlen(combined);
-                snprintf(combined + cur, 4096 - cur,
-                         "Cookie: wr_vid=%s; wr_skey=%s; wr_rt=%s\r\n",
-                         sess->vid, sess->access_token, refresh);
-            }
         }
     }
 
@@ -825,7 +810,29 @@ static bool request_headers(const char *url, const char *custom_headers, char fi
         snprintf(combined + cur, 4096 - cur, "%s", custom_headers);
     }
 
-    // Standard WeRead headers
+    // Standard E-Ink 2.1.2 headers
+    if (eink_or_oauth) {
+        if (strstr(combined, "baseapi:") == NULL) {
+            size_t cur = strlen(combined);
+            snprintf(combined + cur, 4096 - cur, "baseapi: %s\r\n", WEREAD_EINK_BASEAPI);
+        }
+        if (strstr(combined, "appver:") == NULL) {
+            size_t cur = strlen(combined);
+            snprintf(combined + cur, 4096 - cur, "appver: %s\r\n", WEREAD_EINK_APPVER);
+        }
+        if (strstr(combined, "basever:") == NULL) {
+            size_t cur = strlen(combined);
+            snprintf(combined + cur, 4096 - cur, "basever: %s\r\n", WEREAD_EINK_BASEVER);
+        }
+        if (strstr(combined, "osver:") == NULL) {
+            size_t cur = strlen(combined);
+            snprintf(combined + cur, 4096 - cur, "osver: %s\r\n", WEREAD_EINK_OSVER);
+        }
+        if (strstr(combined, "channelId:") == NULL) {
+            size_t cur = strlen(combined);
+            snprintf(combined + cur, 4096 - cur, "channelId: %s\r\n", WEREAD_EINK_CHANNEL_ID);
+        }
+    }
     if (strstr(combined, "User-Agent:") == NULL) {
         size_t cur = strlen(combined);
         snprintf(combined + cur, 4096 - cur, "User-Agent: %s\r\n", WEREAD_DEFAULT_USER_AGENT);
@@ -834,18 +841,9 @@ static bool request_headers(const char *url, const char *custom_headers, char fi
         size_t cur = strlen(combined);
         snprintf(combined + cur, 4096 - cur, "Accept: application/json, text/plain, */*\r\n");
     }
-    if (strstr(combined, "Origin:") == NULL) {
-        size_t cur = strlen(combined);
-        snprintf(combined + cur, 4096 - cur, "Origin: https://weread.qq.com\r\n");
-    }
-    if (strstr(combined, "Referer:") == NULL) {
-        size_t cur = strlen(combined);
-        snprintf(combined + cur, 4096 - cur, "Referer: https://weread.qq.com/\r\n");
-    }
 
     weread_client_strip_sensitive_headers(url, combined, final_headers, 4096);
     return true;
-
 }
 
 static int extract_error_code(const char *resp, size_t resp_len) {
@@ -862,11 +860,18 @@ static int extract_error_code(const char *resp, size_t resp_len) {
     return out;
 }
 
+static bool is_revocation_code(int code) {
+    return code == WEREAD_AUTH_ERRCODE_TOKEN_INVALID ||
+           code == WEREAD_AUTH_ERRCODE_EXPIRED ||
+           code == WEREAD_AUTH_ERRCODE_LOGIN_EXPIRED;
+}
+
 static int classify_session_code(const char *resp, size_t resp_len) {
     if (!resp || !resp_len) return 0;
-    if (strstr(resp, "-2013") == NULL && strstr(resp, "-2012") == NULL) return 0;
+    if (!strstr(resp, "-2011") && !strstr(resp, "-2012") &&
+        !strstr(resp, "-2013") && !strstr(resp, "-2041")) return 0;
     int c = extract_error_code(resp, resp_len);
-    return (c == WEREAD_AUTH_ERRCODE_EXPIRED || c == WEREAD_AUTH_ERRCODE_TIMEOUT) ? c : 0;
+    return (is_revocation_code(c) || c == WEREAD_AUTH_ERRCODE_TIMEOUT) ? c : 0;
 }
 
 static esp_err_t weread_client_request_internal(
@@ -898,15 +903,15 @@ static esp_err_t weread_client_request_internal(
         *out_status = status;
     }
 
-    // 区分超时与会话撤销，超时保留本地凭据以供 Web 进度回退。/ Distinguish timeout from revocation; preserve credentials for web-progress fallback.
     int session_code = classify_session_code(resp, resp_len);
-    bool is_expired = (status == 401) || (session_code == WEREAD_AUTH_ERRCODE_EXPIRED || session_code == WEREAD_AUTH_ERRCODE_TIMEOUT);
-
-    bool is_weblogin = (strstr(url, "/weblogin") != NULL);
+    bool revoked = is_revocation_code(session_code);
+    bool is_expired = (status == 401) || revoked || (session_code == WEREAD_AUTH_ERRCODE_TIMEOUT);
+    bool is_auth_endpoint = is_unauth_eink_url(url);
 
     bool allow_bg_timeout = s_background && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT;
     bool authed = false;
-    if ((!s_background || allow_bg_timeout) && !weread_client_cancelled() && err == ESP_OK && is_expired && !is_weblogin && weread_client_is_trusted_url(url)) {
+    if ((!s_background || allow_bg_timeout) && !weread_client_cancelled() && err == ESP_OK &&
+        is_expired && !is_auth_endpoint && weread_client_is_trusted_url(url)) {
         WR_GUARD;
         authed = weread_auth_is_authenticated();
     }
@@ -921,8 +926,8 @@ static esp_err_t weread_client_request_internal(
                     url, method, custom_headers, body, out_resp, out_len, out_status, false
                 );
             } else {
-                // Renewal failed
-                if (!s_background && session_code == WEREAD_AUTH_ERRCODE_EXPIRED && renew_err == ESP_ERR_INVALID_STATE) {
+                // Renewal failed (rate-limit returns ESP_ERR_TIMEOUT and preserves credentials)
+                if (!s_background && revoked && renew_err == ESP_ERR_INVALID_STATE) {
                     {
                         WR_GUARD;
                         weread_auth_clear_session();
@@ -936,8 +941,8 @@ static esp_err_t weread_client_request_internal(
                 return renew_err;
             }
         } else {
-            // Already replayed once and still expired -> abort loop, clear session
-            if (!s_background && session_code == WEREAD_AUTH_ERRCODE_EXPIRED) {
+            // Already replayed once and still expired -> abort loop, clear session on revocation
+            if (!s_background && revoked) {
                 {
                     WR_GUARD;
                     weread_auth_clear_session();
@@ -983,7 +988,8 @@ typedef struct { char headers[4096];weread_client_identity_t identity; } request
 static bool identity_matches(const weread_client_identity_t *identity) {
     const weread_auth_session_t *session=weread_auth_get_current_session();
     return session&&!strcmp(identity->root,weread_auth_get_storage_root())&&!strcmp(identity->vid,session->vid)&&
-        !strcmp(identity->token,session->access_token)&&!strcmp(identity->refresh,session->refresh_token)&&!strcmp(identity->device,session->device_id);
+        !strcmp(identity->token,session->access_token)&&!strcmp(identity->refresh,session->refresh_token)&&
+        !strcmp(identity->device,session->device_id)&&!strcmp(identity->install,session->install_id);
 }
 bool weread_client_identity_get(weread_client_identity_t *out) { WR_GUARD;
     if(!out)return false;
@@ -991,7 +997,7 @@ bool weread_client_identity_get(weread_client_identity_t *out) { WR_GUARD;
     const weread_auth_session_t *s=weread_auth_get_current_session();
     return s&&wr_copy(out->root,sizeof(out->root),weread_auth_get_storage_root())&&wr_copy(out->vid,sizeof(out->vid),s->vid)&&
         wr_copy(out->token,sizeof(out->token),s->access_token)&&wr_copy(out->refresh,sizeof(out->refresh),s->refresh_token)&&
-        wr_copy(out->device,sizeof(out->device),s->device_id);
+        wr_copy(out->device,sizeof(out->device),s->device_id)&&wr_copy(out->install,sizeof(out->install),s->install_id);
 }
 static void release_snapshot(request_snapshot_t **p) {
     if (*p) { weread_secure_zero(*p, sizeof(**p)); free(*p); *p = NULL; }
@@ -1007,7 +1013,7 @@ static esp_err_t request_captured(const char *url, const char *method,
     if (!snapshot) return ESP_ERR_NO_MEM;
     char *response = NULL; size_t bytes = 0; int status = 0;
     esp_err_t err = ESP_OK;
-    bool is_weblogin = strstr(url, "/weblogin") != NULL;
+    bool is_auth_endpoint = is_unauth_eink_url(url);
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         free(response); response = NULL; bytes = 0; status = 0;
         {
@@ -1020,7 +1026,7 @@ static esp_err_t request_captured(const char *url, const char *method,
         err = weread_client_dispatch_raw(url, method, snapshot->headers, body, &response, &bytes, &status, true);
         int session_code = err == ESP_OK ? classify_session_code(response, bytes) : 0;
         if (!attempt && allow_timeout_renew && err == ESP_OK && !weread_client_cancelled() &&
-            !is_weblogin && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT) {
+            !is_auth_endpoint && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT) {
             {
                 WR_GUARD;
                 if (!identity_matches(&snapshot->identity)) { free(response); return ESP_ERR_INVALID_STATE; }
@@ -1071,6 +1077,52 @@ void weread_client_set_download_transport(weread_download_transport_fn fn, void 
     s_download_transport = fn; s_download_ctx = ctx;
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap, mem_limit;
+    FILE *spill;
+    weread_spill_open_fn open_spill;
+    void *spill_ctx;
+} wr_dl_sink_t;
+
+#if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
+static esp_err_t dl_sink_write(wr_dl_sink_t *s, const void *data, size_t n) {
+    if (!n) return ESP_OK;
+    if (s->spill) return fwrite(data, 1, n, s->spill) == n ? ESP_OK : ESP_FAIL;
+    if (s->len <= s->mem_limit && n <= s->mem_limit - s->len) {
+        size_t need = s->len + n + 1u;
+        if (need > s->cap) {
+            size_t new_cap = s->cap ? s->cap * 2u : 16384u;
+            if (new_cap < need) new_cap = need;
+            if (new_cap > s->mem_limit + 1u) new_cap = s->mem_limit + 1u;
+            uint8_t *next = wr_realloc(s->buf, new_cap);
+            if (!next) return ESP_ERR_NO_MEM;
+            s->buf = next;
+            s->cap = new_cap;
+        }
+        memcpy(s->buf + s->len, data, n);
+        s->len += n;
+        s->buf[s->len] = 0;
+        return ESP_OK;
+    }
+    if (!s->open_spill) return ESP_ERR_INVALID_SIZE;
+    s->spill = s->open_spill(s->spill_ctx);
+    if (!s->spill) return ESP_FAIL;
+    if (s->len && fwrite(s->buf, 1, s->len, s->spill) != s->len) return ESP_FAIL;
+    free(s->buf);
+    s->buf = NULL;
+    s->len = s->cap = 0;
+    return fwrite(data, 1, n, s->spill) == n ? ESP_OK : ESP_FAIL;
+}
+#endif
+
+static bool dl_sink_reset(wr_dl_sink_t *s) {
+    if (s->spill && (ftruncate(fileno(s->spill), 0) || fseek(s->spill, 0, SEEK_SET))) return false;
+    s->len = 0;
+    if (s->buf) s->buf[0] = 0;
+    return true;
+}
+
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
 typedef struct { weread_download_info_t *info; char **redirect; bool invalid; } download_event_t;
 static esp_err_t download_event(esp_http_client_event_t *event) {
@@ -1091,7 +1143,7 @@ static esp_err_t download_event(esp_http_client_event_t *event) {
     }
     return ESP_OK;
 }
-static esp_err_t download_raw(const char *url, const char *headers, FILE *file, size_t limit,
+static esp_err_t download_raw(const char *url, const char *headers, FILE *file, wr_dl_sink_t *sink, size_t limit,
     weread_cancel_fn cancel, void *ctx, weread_download_info_t *info, char **redirect) {
     http_poll_t *poll __attribute__((cleanup(wr_release)))=NULL;
     esp_err_t prepared=http_poll_prepare(url,s_polling,cancel,ctx,&poll);
@@ -1160,7 +1212,10 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
             break;
         }
         if ((size_t)n > limit - info->bytes) { err = ESP_ERR_INVALID_SIZE; break; }
-        if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) { err = ESP_FAIL; break; }
+        if (sink) {
+            esp_err_t werr = dl_sink_write(sink, buffer, (size_t)n);
+            if (werr != ESP_OK) { err = werr; break; }
+        } else if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) { err = ESP_FAIL; break; }
         info->bytes += (size_t)n;
         // 每4块（32KiB）推进一次跨线程进度，节流避免逐块同步。/ Advance cross-thread progress every4 chunks (32KiB), keeping per-chunk sync cheap.
         if (!(++chunks & 3u)) weread_client_report_download_progress(info->bytes, false);
@@ -1181,9 +1236,9 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
 }
 #endif
 
-esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
+static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, size_t limit,
     weread_cancel_fn cancel, void *ctx, weread_download_info_t *info) { WR_MEMORY_SCOPE;
-    if (!url || !file || !limit || !info) return ESP_ERR_INVALID_ARG;
+    if (!url || (!file && !sink) || !limit || !info) return ESP_ERR_INVALID_ARG;
     if (s_network) { esp_err_t ready = s_network(s_network_ctx); if (ready != ESP_OK) return ready; }
     char *redirected __attribute__((cleanup(wr_release))) = NULL;
     const char *current = url;
@@ -1191,39 +1246,46 @@ esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
     for (unsigned attempt = 0; attempt < 2;) {
         memset(info, 0, sizeof(*info));
         char *headers __attribute__((cleanup(release_headers)))=wr_alloc(4096);
-        const char *accept=strstr(current,"/book/chapterdownload?")?NULL:"Accept: image/png,image/jpeg,image/webp,*/*\r\n";
+        bool non_image = strstr(current, "/book/chapterdownload?") ||
+                         strstr(current, "/shelf/sync?") ||
+                         strstr(current, ".tar");
+        const char *accept = non_image ? NULL : "Accept: image/png,image/jpeg,image/webp,*/*\r\n";
         bool hdr_ok = false;
         if (headers) { WR_GUARD; hdr_ok = request_headers(current, accept, headers); }
         if (!headers || !hdr_ok) return ESP_ERR_NO_MEM;
         char *next __attribute__((cleanup(wr_release))) = NULL;
         esp_err_t err;
-        if (s_download_transport) err = s_download_transport(current, headers, file, limit, cancel, ctx, info, s_download_ctx);
+        if (s_download_transport && file) err = s_download_transport(current, headers, file, limit, cancel, ctx, info, s_download_ctx);
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
-        else err = download_raw(current, headers, file, limit, cancel, ctx, info, &next);
+        else err = download_raw(current, headers, file, sink, limit, cancel, ctx, info, &next);
 #else
         else err = ESP_ERR_INVALID_STATE;
 #endif
         release_headers(&headers);
         if (err != ESP_OK || info->bytes > limit) return err == ESP_OK ? ESP_ERR_INVALID_SIZE : err;
-        if (fflush(file)) return ESP_FAIL;
+        FILE *active_file = sink ? sink->spill : file;
+        if (active_file && fflush(active_file)) return ESP_FAIL;
         if (next && (info->status == 301 || info->status == 302 || info->status == 303 || info->status == 307 || info->status == 308)) {
-            // 原生封面会跳到腾讯云；每跳重建请求头，外域绝不继承会话凭据。
-            // Native covers redirect to Tencent storage; rebuild headers on every hop to strip credentials outside qq.com.
-            if (++redirects > 3 || strncmp(next, "https://", 8) || strpbrk(next, "\r\n\\") ||
+            // 原生封面与插图包会跳到腾讯云；每跳重建请求头，外域绝不继承会话凭据。
+            // Native covers/resource archives redirect to CDN hosts; rebuild headers on every hop to strip credentials outside trusted hosts.
+            if (++redirects > 5 || strncmp(next, "https://", 8) || strpbrk(next, "\r\n\\") ||
                 !strcspn(next + 8, "/?#") || memchr(next + 8, '@', strcspn(next + 8, "/?#"))) return ESP_ERR_INVALID_RESPONSE;
-            if (ftruncate(fileno(file), 0) || fseek(file, 0, SEEK_SET)) return ESP_FAIL;
+            if (sink ? !dl_sink_reset(sink) : (ftruncate(fileno(file), 0) || fseek(file, 0, SEEK_SET))) return ESP_FAIL;
             free(redirected); redirected = next; next = NULL; current = redirected;
             continue;
         }
         int code = 0;
-        if (info->bytes <= 4096 && !fseek(file, 0, SEEK_SET)) {
+        if (sink && !sink->spill) {
+            if (sink->len <= 4096 && sink->buf) code = classify_session_code((const char *)sink->buf, sink->len);
+        } else if (active_file && info->bytes <= 4096 && !fseek(active_file, 0, SEEK_SET)) {
             char *text __attribute__((cleanup(wr_release)))=wr_alloc(4097);
             if(!text)return ESP_ERR_NO_MEM;
-            size_t n = fread(text, 1, 4096, file); text[n] = 0;
-            code = extract_error_code(text, n);
+            size_t n = fread(text, 1, 4096, active_file); text[n] = 0;
+            code = classify_session_code(text, n);
         }
+        bool revoked = is_revocation_code(code);
         if (!weread_client_is_trusted_url(current) ||
-            (info->status != 401 && code != -2013 && code != -2012)) {
+            (info->status != 401 && !revoked && code != WEREAD_AUTH_ERRCODE_TIMEOUT)) {
             // 正文传输结束且不再续签时才进入解包/校验；401/续签重下不会先跳到“校验”再倒回下载。
             // Only a finished, non-renewing body moves on to unpack/verify; a 401 renewal replay cannot jump to verify first.
             if (info->status == 200) weread_client_report_download_progress(info->bytes, true);
@@ -1231,7 +1293,7 @@ esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
         }
         if (s_background && code != WEREAD_AUTH_ERRCODE_TIMEOUT) return ESP_ERR_INVALID_RESPONSE;
         if (attempt || (cancel && cancel(ctx))) {
-            if (attempt && code == -2013 && !s_background) {
+            if (attempt && revoked && !s_background) {
                 { WR_GUARD; weread_auth_clear_session(); }
 #if defined(ESP_PLATFORM)
                 http_pool_close();
@@ -1240,9 +1302,72 @@ esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
             return ESP_FAIL;
         }
         err = weread_auth_renew_session(NULL);
-        if (err != ESP_OK) return err;
-        if (ftruncate(fileno(file), 0) || fseek(file, 0, SEEK_SET)) return ESP_FAIL;
+        if (err != ESP_OK) {
+            if (!s_background && revoked && err == ESP_ERR_INVALID_STATE) {
+                { WR_GUARD; weread_auth_clear_session(); }
+#if defined(ESP_PLATFORM)
+                http_pool_close();
+#endif
+            }
+            return err;
+        }
+        if (sink ? !dl_sink_reset(sink) : (ftruncate(fileno(file), 0) || fseek(file, 0, SEEK_SET))) return ESP_FAIL;
         ++attempt;
     }
     return ESP_FAIL;
+}
+
+esp_err_t weread_client_download(const char *url, FILE *file, size_t limit,
+    weread_cancel_fn cancel, void *ctx, weread_download_info_t *info) {
+    if (!url || !file || !limit || !info) return ESP_ERR_INVALID_ARG;
+    return download_core(url, file, NULL, limit, cancel, ctx, info);
+}
+
+esp_err_t weread_client_download_buffered(const char *url, uint8_t **mem_out, size_t *mem_len, size_t mem_limit,
+    FILE **spill_file_io, weread_spill_open_fn open_spill, void *spill_ctx, size_t total_limit,
+    weread_cancel_fn cancel, void *ctx, weread_download_info_t *info) { WR_MEMORY_SCOPE;
+    if (!url || !mem_out || !mem_len || !spill_file_io || !total_limit || !info) return ESP_ERR_INVALID_ARG;
+    *mem_out = NULL; *mem_len = 0; *spill_file_io = NULL;
+    if (s_download_transport) {
+        FILE *tmp = tmpfile();
+        if (!tmp) return ESP_FAIL;
+        esp_err_t err = download_core(url, tmp, NULL, total_limit, cancel, ctx, info);
+        if (err != ESP_OK) { fclose(tmp); return err; }
+        if (info->bytes <= mem_limit) {
+            uint8_t *buf = wr_alloc(info->bytes ? info->bytes + 1u : 1u);
+            if (!buf) { fclose(tmp); return ESP_ERR_NO_MEM; }
+            if (info->bytes) {
+                rewind(tmp);
+                if (fread(buf, 1, info->bytes, tmp) != info->bytes) { free(buf); fclose(tmp); return ESP_FAIL; }
+            }
+            buf[info->bytes] = 0;
+            fclose(tmp);
+            *mem_out = buf; *mem_len = info->bytes;
+            return ESP_OK;
+        }
+        rewind(tmp);
+        *spill_file_io = tmp;
+        return ESP_OK;
+    }
+    wr_dl_sink_t sink = { .mem_limit = mem_limit, .open_spill = open_spill, .spill_ctx = spill_ctx };
+    esp_err_t err = download_core(url, NULL, &sink, total_limit, cancel, ctx, info);
+    if (err != ESP_OK) {
+        free(sink.buf);
+        if (sink.spill) fclose(sink.spill);
+        return err;
+    }
+    if (sink.spill) {
+        free(sink.buf);
+        rewind(sink.spill);
+        *spill_file_io = sink.spill;
+    } else {
+        if (!sink.buf) {
+            sink.buf = wr_alloc(1);
+            if (!sink.buf) return ESP_ERR_NO_MEM;
+            sink.buf[0] = 0;
+        }
+        *mem_out = sink.buf;
+        *mem_len = sink.len;
+    }
+    return ESP_OK;
 }

@@ -3,10 +3,10 @@
 
 Covers:
 - Category 1: Empty Bookshelf (empty books array, disk persistence, offline read, incremental sync fallback, UI empty placeholder)
-- Category 2: Empty syncbook IDs (empty bookIds array, zero network requests, shelf preservation, null books fallback, missing key fallback)
+- Category 2: Empty /book/info & Single-Shot Shelf IDs (empty shelf, zero network requests for empty IDs, shelf preservation, null/missing fallback)
 - Category 3: Empty Chapters List (empty TOC response, chapters.json persistence, reader error view, count == 0, out of bounds load)
 - Category 4: Empty info.txt Files (0-byte info.txt, whitespace info.txt, empty files list in JSON, missing referenced files, empty part file)
-- Category 5: Empty Auth Tokens (empty accessToken in auth.json, missing keys in auth.json, empty token in weblogin, empty session request, empty skey in polling)
+- Category 5: Empty Auth Tokens (empty accessToken in auth.json, missing keys in auth.json, empty token in /login, empty session request, empty wx_code in polling)
 - Category 6: Zero-Byte Downloads (0-byte chapter payload, 0-byte cover payload, 0-byte JSON response, 0-byte chapters.json on disk, 0-byte shelf.json on disk)
 - Category 7: Zero Progress Values (progress:0 initial position, reporting progress:0, cloud 0 does not erase local, 0 total chapters clamping, 0 reading time)
 """
@@ -185,75 +185,72 @@ def test_empty_shelf_ui_empty_placeholder():
 
 
 # ==============================================================================
-# Category 2: Empty syncbook IDs
+# Category 2: Empty /book/info & Shelf IDs
 # ==============================================================================
 
 def test_empty_syncbook_request_empty_response():
-    """Verify calling /shelf/syncbook when catalog is empty returns empty books array."""
+    """Verify calling /shelf/sync when catalog is empty returns empty books array."""
     reset_mock_state()
     set_mock_state({"books": []})
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": []})
+    status, _, body = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data["books"] == []
 
 
 def test_empty_syncbook_no_network_requests():
-    """Verify syncbook manager does not make HTTP requests when given 0 IDs."""
+    """Verify detail refresher does not make /book/info requests when given 0 IDs."""
     reset_mock_state()
 
-    def get_syncbook_history_count() -> int:
+    def get_info_history_count() -> int:
         _, _, hist_body = api_request("GET", "/mock/control/history")
         hist_data = json.loads(hist_body.decode("utf-8"))
-        return len([r for r in hist_data.get("history", []) if r.get("path") == "/shelf/syncbook"])
+        return len([r for r in hist_data.get("history", []) if r.get("path") == "/book/info"])
 
-    def sync_books_client(book_ids: list[str]) -> list[dict]:
+    def refresh_books_client(book_ids: list[str]) -> list[dict]:
         if not book_ids:
-            return []  # Client suppresses request for empty list
-        status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": book_ids})
-        if status == 200:
-            return json.loads(body.decode("utf-8")).get("books", [])
-        return []
+            return []
+        out = []
+        for bid in book_ids:
+            status, _, body = api_request("GET", f"/book/info?bookId={bid}&myzy=1")
+            if status == 200:
+                out.append(json.loads(body.decode("utf-8")))
+        return out
 
-    # Baseline syncbook request count
-    count_before = get_syncbook_history_count()
-
-    # Call with empty list
-    books = sync_books_client([])
+    count_before = get_info_history_count()
+    books = refresh_books_client([])
     assert books == []
+    count_after_empty = get_info_history_count()
+    assert count_after_empty == count_before, f"Expected 0 /book/info requests, got {count_after_empty - count_before}"
 
-    # Verify zero network requests were dispatched to /shelf/syncbook
-    count_after_empty = get_syncbook_history_count()
-    assert count_after_empty == count_before, f"Expected 0 syncbook requests, but got {count_after_empty - count_before}"
-
-    # Contrasting check: non-empty list DOES dispatch request
-    non_empty_books = sync_books_client(["test_book_101"])
-    count_after_nonempty = get_syncbook_history_count()
-    assert count_after_nonempty == count_before + 1, "Non-empty ID list must dispatch 1 request"
+    non_empty_books = refresh_books_client(["test_book_101"])
+    assert len(non_empty_books) == 1
+    count_after_nonempty = get_info_history_count()
+    assert count_after_nonempty == count_before + 1, "Non-empty ID list must dispatch 1 /book/info request"
 
 
 def test_empty_syncbook_merge_preserves_existing_shelf():
-    """Verify merging empty syncbook response does not delete or alter existing books."""
+    """Verify merging empty shelf response does not delete or alter existing books."""
     local_shelf = {"book_1": {"title": "Book One"}}
-    syncbook_response = {"books": []}
-    for b in syncbook_response["books"]:
+    sync_response = {"books": []}
+    for b in sync_response["books"]:
         local_shelf[b["bookId"]] = b
     assert "book_1" in local_shelf
     assert local_shelf["book_1"]["title"] == "Book One"
 
 
 def test_empty_syncbook_null_books_fallback():
-    """Verify response with 'books': null is safely converted to empty list."""
+    """Verify /book/info returning 404 or null payload is safely skipped."""
     reset_mock_state()
     set_mock_state({
         "endpoint_errors": {
-            "/shelf/syncbook": {
+            "/book/info": {
                 "status": 200,
                 "body": {"books": None, "synckey": 100}
             }
         }
     })
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["b1"]})
+    status, _, body = api_request("GET", "/book/info?bookId=b1&myzy=1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     books = data.get("books") or []
@@ -261,17 +258,17 @@ def test_empty_syncbook_null_books_fallback():
 
 
 def test_empty_syncbook_missing_books_key_fallback():
-    """Verify response missing 'books' key falls back to empty list."""
+    """Verify /book/info missing bookVersion/books falls back cleanly."""
     reset_mock_state()
     set_mock_state({
         "endpoint_errors": {
-            "/shelf/syncbook": {
+            "/book/info": {
                 "status": 200,
-                "body": {"synckey": 100}  # Missing 'books' key
+                "body": {"synckey": 100}
             }
         }
     })
-    status, _, body = api_request("POST", "/shelf/syncbook", {"bookIds": ["b1"]})
+    status, _, body = api_request("GET", "/book/info?bookId=b1&myzy=1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     books = data.get("books", [])
@@ -404,7 +401,7 @@ def test_empty_auth_json_missing_keys():
 
 
 def test_empty_token_in_weblogin_response():
-    """Verify /weblogin returning empty accessToken is rejected as login failure."""
+    """Verify /login returning empty accessToken is rejected as login failure."""
     login_resp = {"accessToken": "", "refreshToken": ""}
     login_successful = bool(login_resp.get("accessToken"))
     assert login_successful is False
@@ -430,9 +427,9 @@ def test_empty_session_prevents_authenticated_request():
 
 
 def test_empty_skey_in_qr_polling():
-    """Verify polling response with empty skey remains in unauthenticated state."""
-    poll_data = {"vid": 12345, "skey": ""}
-    auth_ready = bool(poll_data.get("vid") and poll_data.get("skey"))
+    """Verify /connect/l/qrconnect 405 response with empty wx_code remains unauthenticated."""
+    poll_data = {"wx_errcode": 405, "wx_code": ""}
+    auth_ready = poll_data.get("wx_errcode") == 405 and bool(poll_data.get("wx_code"))
     assert auth_ready is False
 
 
@@ -508,10 +505,36 @@ def test_zero_progress_initial_reading_position():
     assert initial_progress["chapterOffset"] == 0
 
 
+def _signed_zero_read(progress: int) -> dict:
+    _, _, fb = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fb.decode("utf-8"))["feature"]["guest_token"]
+    vid, dev, ts, rnd = "12345678", "eink_boox_01", 1700000100, 12345
+    parts = [vid, dev, dev, "test_book_101", "0", "+08:00", "0", "0"]
+    sig = weread_mock_server.eink_sign([gt, str(rnd), str(ts), "_".join(parts)])
+    return {
+        "appId": dev,
+        "bookId": "test_book_101",
+        "bookVersion": 100,
+        "chapterUid": 1,
+        "chapterIdx": 1,
+        "chapterOffset": 0,
+        "progress": progress,
+        "readingTime": 0,
+        "risk": 0,
+        "recordCreateTimeZone": "+08:00",
+        "hours": [],
+        "deviceId": dev,
+        "installId": "mock_install_01",
+        "timestamp": ts,
+        "random": rnd,
+        "signature": sig,
+    }
+
+
 def test_zero_progress_reporting():
-    """Verify reporting progress: 0 succeeds and does not cause division by zero."""
+    """Verify reporting progress: 0 via signed POST /book/read succeeds."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 0})
+    status, _, body = api_request("POST", "/book/read", _signed_zero_read(0), headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data.get("succ") == 1
@@ -552,10 +575,9 @@ def test_zero_progress_percentage_clamping():
 
 
 def test_zero_reading_time_reporting():
-    """Verify reporting readingTime: 0 seconds is handled without error."""
+    """Verify reporting readingTime: 0 seconds via signed POST /book/read is handled without error."""
     reset_mock_state()
-    payload = {"bookId": "test_book_101", "readingTime": 0, "progress": 5}
-    status, _, body = api_request("POST", "/book/read", payload)
+    status, _, body = api_request("POST", "/book/read", _signed_zero_read(5), headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data.get("succ") == 1

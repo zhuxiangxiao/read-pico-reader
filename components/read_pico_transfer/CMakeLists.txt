@@ -22,5 +22,6 @@ idf_component_register(SRCS ${kiiko_selected_sources}
     INCLUDE_DIRS "include"
     REQUIRES kiiko_locale ble_page_turner read_pico_search esp_wifi esp_netif esp_event esp_http_server nvs_flash fatfs esp_timer espressif__cjson
     EMBED_TXTFILES "upload.html")
+target_compile_options(${COMPONENT_LIB} PRIVATE -Oz -fno-inline-small-functions -Wno-error=format-truncation)
 
 endif()

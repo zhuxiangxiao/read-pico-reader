@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: 2026 kiikoread
  * SPDX-License-Identifier: LicenseRef-Kiikoread-Personal-Study-1.0
  *
- * 中文：微信读书传输加解密、ZipCrypto/TAR 解包与 Web 进度签名实现。
- * English: WeRead transport decryption, ZipCrypto/TAR unpacking, and Web progress signing.
+ * 中文：微信读书传输加解密、ZipCrypto/TAR 解包与 E-Ink 2.1.2 签名实现。
+ * English: WeRead transport decryption, ZipCrypto/TAR unpacking, and E-Ink 2.1.2 signing.
  */
 // 网络和缓存按体积优化，保留双板原应用分区。/ Optimize network/cache code for size within the original app slots.
 #if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
@@ -13,11 +13,12 @@
 
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_PLATFORM_CRYPTO)
 #include "aes/esp_aes.h"
-#include "esp_rom_md5.h"
+#include "psa/crypto.h"
 #define WR_PLATFORM_CRYPTO 1
 #endif
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -897,237 +898,242 @@ esp_err_t book_weread_unpack_tar_file(FILE *f, book_weread_archive_chunk_fn sink
     return err != ESP_OK ? err : entries ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
-/* ---- RFC 1321 MD5（供 Web ID 混淆使用）/ RFC 1321 MD5 --------------------- */
+/* ---- SHA-256 与 E-Ink 2.1.2 签名 / SHA-256 & E-Ink 2.1.2 Signing -------- */
+
+static void hex_lower(const uint8_t *in, size_t len, char *out) {
+    static const char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; ++i) {
+        out[i * 2] = kHex[in[i] >> 4];
+        out[i * 2 + 1] = kHex[in[i] & 0xf];
+    }
+    out[len * 2] = 0;
+}
 
 #if defined(WR_PLATFORM_CRYPTO)
-static void md5_hex(const char *in,size_t len,char out_hex[33]){
-    md5_context_t md5;uint8_t digest[16];esp_rom_md5_init(&md5);
-    while(len){uint32_t chunk=len>UINT32_MAX?UINT32_MAX:(uint32_t)len;esp_rom_md5_update(&md5,in,chunk);in+=chunk;len-=chunk;}
-    esp_rom_md5_final(digest,&md5);
-    static const char hex[]="0123456789abcdef";
-    for(unsigned i=0;i<16;++i){out_hex[i*2]=hex[digest[i]>>4];out_hex[i*2+1]=hex[digest[i]&15];}
-    out_hex[32]=0;
+static bool sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint8_t empty = 0;
+    size_t written = 0;
+    const uint8_t *src = data ? data : (len == 0 ? &empty : NULL);
+    if (!src) return false;
+    return psa_crypto_init() == PSA_SUCCESS &&
+           psa_hash_compute(PSA_ALG_SHA_256, src, len, out, 32, &written) == PSA_SUCCESS &&
+           written == 32;
 }
 #else
-static void md5_transform(uint32_t state[4], const uint8_t block[64]) {
+static uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     static const uint32_t k[64] = {
-        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
-        0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
-        0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
-        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
-        0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
-        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
-        0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391,
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u,
     };
-    static const uint8_t s[64] = {
-        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
-        5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
-        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
-        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21,
-    };
-    uint32_t m[16];
-    for (int i = 0; i < 16; ++i) m[i] = le32(block + i * 4);
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) w[i] = be32(block + i * 4);
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
     for (int i = 0; i < 64; ++i) {
-        uint32_t f, g;
-        if (i < 16)      { f = (b & c) | ((~b) & d); g = (uint32_t)i; }
-        else if (i < 32) { f = (d & b) | ((~d) & c); g = (uint32_t)((5 * i + 1) % 16); }
-        else if (i < 48) { f = b ^ c ^ d;            g = (uint32_t)((3 * i + 5) % 16); }
-        else             { f = c ^ (b | (~d));       g = (uint32_t)((7 * i) % 16); }
-        f += a + k[i] + m[g];
-        a = d;
-        d = c;
-        c = b;
-        b += (f << s[i]) | (f >> (32 - s[i]));
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
     }
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
-static void md5_hex(const char *in, size_t len, char out_hex[33]) {
-    uint32_t state[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+static bool sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    if (!data && len) return false;
+    uint32_t state[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u,
+    };
     uint8_t buf[64];
     size_t pos = 0;
     while (pos + 64u <= len) {
-        md5_transform(state, (const uint8_t *)in + pos);
+        sha256_transform(state, data + pos);
         pos += 64u;
     }
     size_t rem = len - pos;
     memset(buf, 0, sizeof(buf));
-    if (rem) memcpy(buf, in + pos, rem);
+    if (rem) memcpy(buf, data + pos, rem);
     buf[rem] = 0x80;
     if (rem >= 56u) {
-        md5_transform(state, buf);
+        sha256_transform(state, buf);
         memset(buf, 0, sizeof(buf));
     }
     uint64_t bit_len = (uint64_t)len * 8u;
-    for (int i = 0; i < 8; ++i) buf[56 + i] = (uint8_t)(bit_len >> (i * 8));
-    md5_transform(state, buf);
-
-    static const char kHex[] = "0123456789abcdef";
-    for (int i = 0; i < 4; ++i) {
-        for (int b = 0; b < 4; ++b) {
-            uint8_t v = (uint8_t)(state[i] >> (b * 8));
-            out_hex[(i * 4 + b) * 2] = kHex[v >> 4];
-            out_hex[(i * 4 + b) * 2 + 1] = kHex[v & 0xf];
-        }
+    for (int i = 0; i < 8; ++i) buf[56 + i] = (uint8_t)(bit_len >> ((7 - i) * 8));
+    sha256_transform(state, buf);
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = (uint8_t)(state[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(state[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(state[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(state[i]);
     }
-    out_hex[32] = 0;
+    return true;
 }
-
 #endif
 
-/* ---- Web `/web/book/read` 签名 / Web Progress Obfuscation & Signing ------- */
+bool book_weread_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    if (!out_hex) return false;
+    uint8_t digest[32];
+    if (!sha256_raw(data, len, digest)) return false;
+    hex_lower(digest, sizeof(digest), out_hex);
+    return true;
+}
 
-bool book_weread_encode_web_id(const char *value, char *out, size_t cap) {
-    if (!value || !out || cap < 32) return false;
-    size_t vlen = strlen(value);
-    char md5h[33];
-    md5_hex(value, vlen, md5h);
+bool book_weread_eink_login_signature(int64_t timestamp_ms, const char *device_id,
+                                      unsigned random_val, char out_sig[65]) {
+    if (!device_id || !*device_id || !out_sig || timestamp_ms <= 0) return false;
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%" PRId64 "%s%u", timestamp_ms, device_id, random_val);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    return book_weread_sha256_hex((const uint8_t *)buf, (size_t)n, out_sig);
+}
 
-    bool all_digits = vlen > 0;
-    for (size_t i = 0; i < vlen; ++i) {
-        if (!isdigit((unsigned char)value[i])) { all_digits = false; break; }
-    }
+static const uint8_t k_eink_remap[256] = {
+    52,202,85,64,29,182,147,198,49,48,41,53,50,167,184,17,
+    194,181,22,250,139,177,36,164,16,144,4,233,8,248,59,138,
+    156,140,68,249,188,92,105,226,161,218,210,211,117,137,247,30,
+    45,80,86,215,114,83,191,34,251,32,15,1,46,69,135,110,
+    102,72,242,224,205,254,103,169,67,244,148,81,206,165,74,238,
+    19,38,142,204,170,51,20,93,14,57,187,207,145,43,129,77,
+    234,153,236,26,44,133,197,217,54,116,75,24,225,241,61,157,
+    65,159,180,23,13,214,76,190,220,175,151,40,119,240,98,255,
+    113,193,200,39,143,108,104,168,155,230,89,28,27,18,9,152,
+    78,63,6,55,0,186,31,10,25,47,201,213,208,87,73,111,
+    253,37,228,97,12,66,203,150,100,95,219,173,96,35,141,154,
+    109,195,196,94,62,185,146,106,189,91,7,127,118,149,237,79,
+    171,132,122,128,231,120,199,229,235,115,131,107,252,56,70,125,
+    71,101,179,82,99,58,5,209,239,163,166,222,158,60,2,174,
+    178,123,160,246,243,42,192,172,134,3,90,84,11,245,130,212,
+    126,227,223,176,216,221,33,232,124,136,162,121,88,112,183,21,
+};
 
-    char body[256];
-    size_t pos = 0;
-    memcpy(body, md5h, 3); pos += 3;
-    body[pos++] = all_digits ? '3' : '4';
-    body[pos++] = '2';
-    memcpy(body + pos, md5h + 30, 2); pos += 2;
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    bool owned;
+} eink_slice_t;
 
-    if (all_digits) {
-        for (size_t i = 0; i < vlen; i += 9u) {
-            char seg[10];
-            size_t take = vlen - i < 9u ? vlen - i : 9u;
-            memcpy(seg, value + i, take);
-            seg[take] = 0;
-            unsigned long val = strtoul(seg, NULL, 10);
-            char hex_seg[16];
-            int hn = snprintf(hex_seg, sizeof(hex_seg), "%lx", val);
-            if (hn <= 0) return false;
-            if (i > 0) {
-                if (pos + 1u >= sizeof(body)) return false;
-                body[pos++] = 'g';
-            }
-            if (pos + 2u + (size_t)hn >= sizeof(body)) return false;
-            int wr = snprintf(body + pos, sizeof(body) - pos, "%02x%s", hn, hex_seg);
-            if (wr <= 0) return false;
-            pos += (size_t)wr;
-        }
+static int cmp_eink_slice(const void *a, const void *b) {
+    const eink_slice_t *sa = (const eink_slice_t *)a;
+    const eink_slice_t *sb = (const eink_slice_t *)b;
+    size_t min_len = sa->len < sb->len ? sa->len : sb->len;
+    int c = min_len ? memcmp(sa->data, sb->data, min_len) : 0;
+    if (c != 0) return c;
+    return sa->len < sb->len ? -1 : (sa->len > sb->len ? 1 : 0);
+}
+
+static void eink_rotate(const uint8_t *in, size_t len, uint8_t *out) {
+    uint8_t checksum = 0;
+    for (size_t i = 0; i < len; ++i) checksum ^= in[i];
+    size_t offset = len ? ((size_t)(checksum % 11u) % len) : 0u;
+    if (offset == 0u) {
+        memcpy(out, in, len);
     } else {
-        // Encode UTF-8 string as UTF-16LE uint16 hex chunks matching Python client.py.
-        char hex_buf[200] = {0};
-        size_t hpos = 0;
-        const uint8_t *p = (const uint8_t *)value;
-        while (*p) {
-            uint32_t cp = 0;
-            if (*p < 0x80) { cp = *p++; }
-            else if ((*p & 0xe0) == 0xc0 && p[1]) {
-                cp = ((uint32_t)(p[0] & 0x1f) << 6) | (p[1] & 0x3f);
-                p += 2;
-            } else if ((*p & 0xf0) == 0xe0 && p[1] && p[2]) {
-                cp = ((uint32_t)(p[0] & 0x0f) << 12) | ((uint32_t)(p[1] & 0x3f) << 6) | (p[2] & 0x3f);
-                p += 3;
-            } else if ((*p & 0xf8) == 0xf0 && p[1] && p[2] && p[3]) {
-                cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3f) << 12) |
-                     ((uint32_t)(p[2] & 0x3f) << 6) | (p[3] & 0x3f);
-                p += 4;
-            } else { cp = *p++; }
-            if (cp <= 0xffffu) {
-                int w = snprintf(hex_buf + hpos, sizeof(hex_buf) - hpos, "%x", (unsigned)cp);
-                if (w <= 0 || hpos + (size_t)w >= sizeof(hex_buf)) return false;
-                hpos += (size_t)w;
-            } else {
-                uint32_t u = cp - 0x10000u;
-                uint16_t hi = (uint16_t)(0xd800u + (u >> 10));
-                uint16_t lo = (uint16_t)(0xdc00u + (u & 0x3ffu));
-                int w = snprintf(hex_buf + hpos, sizeof(hex_buf) - hpos, "%x%x", hi, lo);
-                if (w <= 0 || hpos + (size_t)w >= sizeof(hex_buf)) return false;
-                hpos += (size_t)w;
-            }
+        memcpy(out, in + (len - offset), offset);
+        memcpy(out + offset, in, len - offset);
+    }
+}
+
+bool book_weread_eink_sign(const char *const *parts, size_t part_count, char out_sig[65]) {
+    if (!out_sig || part_count > 16u || (part_count && !parts)) return false;
+    eink_slice_t slices[17];
+    memset(slices, 0, sizeof(slices));
+    slices[0].data = (uint8_t *)"5a6f1";
+    slices[0].len = 5u;
+
+    size_t total_len = 5u;
+    bool ok = true;
+    for (size_t i = 0; i < part_count; ++i) {
+        if (!parts[i]) { ok = false; break; }
+        size_t len = strlen(parts[i]);
+        if (len > SIZE_MAX - total_len) { ok = false; break; }
+        uint8_t *mapped = len ? WR_ALLOC(len) : NULL;
+        if (len && !mapped) { ok = false; break; }
+        for (size_t j = 0; j < len; ++j) mapped[j] = k_eink_remap[(uint8_t)parts[i][j]];
+        slices[i + 1u].data = mapped;
+        slices[i + 1u].len = len;
+        slices[i + 1u].owned = true;
+        total_len += len;
+    }
+
+    uint8_t *concat = ok ? WR_ALLOC(total_len) : NULL;
+    uint8_t *rot0 = ok && concat ? WR_ALLOC(total_len) : NULL;
+    if (!concat || !rot0) ok = false;
+
+    if (ok) {
+        qsort(slices, part_count + 1u, sizeof(eink_slice_t), cmp_eink_slice);
+        size_t pos = 0;
+        for (size_t i = 0; i < part_count + 1u; ++i) {
+            if (slices[i].len) memcpy(concat + pos, slices[i].data, slices[i].len);
+            pos += slices[i].len;
         }
-        if (pos + 2u + hpos >= sizeof(body)) return false;
-        int wr = snprintf(body + pos, sizeof(body) - pos, "%02x%s", (unsigned)hpos, hex_buf);
-        if (wr <= 0) return false;
-        pos += (size_t)wr;
-    }
-
-    if (pos < 20u) {
-        size_t need = 20u - pos;
-        if (pos + need >= sizeof(body)) return false;
-        memcpy(body + pos, md5h, need);
-        pos += need;
-    }
-    body[pos] = 0;
-
-    char tail_md5[33];
-    md5_hex(body, pos, tail_md5);
-    int total = snprintf(out, cap, "%s%.3s", body, tail_md5);
-    return total > 0 && (size_t)total < cap;
-}
-
-bool book_weread_generate_web_app_id(const char *user_agent, char *out, size_t cap) {
-    if (!user_agent || !out || cap < 32) return false;
-    char prefix[16];
-    size_t plen = 0;
-    const char *p = user_agent;
-    while (plen < 12) {
-        const char *sp = strchr(p, ' ');
-        size_t wlen = sp ? (size_t)(sp - p) : strlen(p);
-        prefix[plen++] = (char)('0' + (wlen % 10u));
-        if (!sp) break;
-        p = sp + 1;
-    }
-    prefix[plen] = 0;
-
-    uint32_t acc = 0;
-    for (const unsigned char *u = (const unsigned char *)user_agent; *u; ++u)
-        acc = (0x83u * acc + *u) & UINT32_C(0x7fffffff);
-
-    int n = snprintf(out, cap, "wb%sh%u", prefix, (unsigned)acc);
-    return n > 0 && (size_t)n < cap;
-}
-
-static size_t url_encode_safe(const char *in, char *out, size_t cap) {
-    static const char kSafe[] = "~!*()'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.";
-    static const char kHex[] = "0123456789ABCDEF";
-    size_t pos = 0;
-    for (const unsigned char *p = (const unsigned char *)in; *p; ++p) {
-        if (*p < 0x80 && strchr(kSafe, (char)*p) != NULL) {
-            if (pos + 1u >= cap) return 0;
-            out[pos++] = (char)*p;
-        } else {
-            if (pos + 3u >= cap) return 0;
-            out[pos++] = '%';
-            out[pos++] = kHex[*p >> 4];
-            out[pos++] = kHex[*p & 0xf];
+        eink_rotate(concat, total_len, rot0);
+        char h1[65];
+        uint8_t h1_rot[64];
+        ok = book_weread_sha256_hex(rot0, total_len, h1);
+        if (ok) {
+            eink_rotate((const uint8_t *)h1, 64u, h1_rot);
+            ok = book_weread_sha256_hex(h1_rot, 64u, out_sig);
         }
     }
-    out[pos] = 0;
-    return pos;
+
+    free(rot0);
+    free(concat);
+    for (size_t i = 0u; i < part_count + 1u; ++i) {
+        if (slices[i].owned) free(slices[i].data);
+    }
+    return ok;
 }
 
-static size_t utf8_prefix_chars(const char *s, size_t max_chars, char *out, size_t cap) {
-    if (!s || !out || !cap) return 0;
-    size_t chars = 0, bytes = 0;
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p && chars < max_chars) {
-        size_t n = *p < 0x80 ? 1 : (*p < 0xe0 ? 2 : (*p < 0xf0 ? 3 : 4));
-        if (strnlen((const char *)p, n) < n || bytes + n >= cap) break;
-        memcpy(out + bytes, p, n);
-        bytes += n;
-        p += n;
-        ++chars;
+typedef struct {
+    int64_t start_of_hour;
+    uint32_t reading_time;
+} eink_hour_bucket_t;
+
+static size_t build_hour_buckets(uint32_t reading_time, int64_t end_ts, int64_t now_ts,
+                                 eink_hour_bucket_t buckets[25], uint32_t *out_total) {
+    *out_total = 0;
+    if (!reading_time) return 0;
+    uint32_t dur = reading_time > 86400u ? 86400u : reading_time;
+    int64_t end_at = (end_ts >= 1 && end_ts <= now_ts) ? end_ts : now_ts;
+    int64_t at = end_at > (int64_t)dur ? (end_at - (int64_t)dur) : 1;
+    uint32_t left = dur;
+    size_t count = 0;
+    while (left > 0u && count < 25u) {
+        int64_t hour = at - (at % 3600);
+        int64_t rem_in_hour = hour + 3600 - at;
+        uint32_t sec = (uint32_t)left < (uint32_t)rem_in_hour ? left : (uint32_t)rem_in_hour;
+        buckets[count].start_of_hour = hour;
+        buckets[count].reading_time = sec;
+        *out_total += sec;
+        ++count;
+        at += (int64_t)sec;
+        left -= sec;
     }
-    out[bytes] = 0;
-    return bytes;
+    return count;
 }
 
 static bool json_escape(const char *in, char *out, size_t cap) {
     size_t pos = 0;
-    for (const unsigned char *p = (const unsigned char *)in; *p; ++p) {
+    for (const unsigned char *p = (const unsigned char *)(in ? in : ""); *p; ++p) {
         const char *rep = NULL;
         char esc[7];
         if (*p == '"') rep = "\\\"";
@@ -1153,59 +1159,162 @@ static bool json_escape(const char *in, char *out, size_t cap) {
     return true;
 }
 
-bool book_weread_build_web_read_body(const char *book_id, uint32_t chapter_uid,
-                                     uint32_t chapter_idx, uint32_t chapter_offset,
-                                     uint32_t progress, const char *summary,
-                                     int64_t timestamp, const char *user_agent,
-                                     char *out, size_t out_cap) {
-    if (!book_id || !*book_id || !user_agent || !out || out_cap < 256) return false;
-    char app_id[64], enc_b[256], enc_c[96], enc_ps[96];
-    char uid_str[24], ts_str[32];
-    snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)chapter_uid);
-    snprintf(ts_str, sizeof(ts_str), "%lld", (long long)timestamp);
+static bool valid_zone(const char *z) {
+    if (!z || strlen(z) != 6u) return false;
+    if (z[0] != '+' && z[0] != '-') return false;
+    if (z[3] != ':') return false;
+    return isdigit((unsigned char)z[1]) && isdigit((unsigned char)z[2]) &&
+           isdigit((unsigned char)z[4]) && isdigit((unsigned char)z[5]);
+}
 
-    if (!book_weread_generate_web_app_id(user_agent, app_id, sizeof(app_id)) ||
-        !book_weread_encode_web_id(book_id, enc_b, sizeof(enc_b)) ||
-        !book_weread_encode_web_id(uid_str, enc_c, sizeof(enc_c)) ||
-        !book_weread_encode_web_id(ts_str, enc_ps, sizeof(enc_ps))) {
+static bool build_single_book_json(const book_weread_eink_report_t *req, bool is_batch,
+                                   char *out, size_t out_cap) {
+    if (!req || !out || out_cap < 512u ||
+        !req->vid || !*req->vid || !req->device_id || !*req->device_id ||
+        !req->book_id || !*req->book_id || req->now_timestamp < 1 || req->now_timestamp > 4102444800LL) {
+        return false;
+    }
+    if (!req->time_only && (!req->install_id || !*req->install_id)) return false;
+    if (req->time_only && !req->reading_time) return false;
+
+    const char *zone = (req->time_zone && *req->time_zone) ? req->time_zone : "+08:00";
+    if (!valid_zone(zone)) return false;
+    const char *guest = (req->guest_token && *req->guest_token) ? req->guest_token : WEREAD_EINK_DEFAULT_GUEST_TOKEN;
+    unsigned rnd = req->random_val % 1000u;
+
+    eink_hour_bucket_t buckets[25];
+    uint32_t total_rt = 0;
+    size_t bucket_count = build_hour_buckets(req->reading_time, req->end_timestamp, req->now_timestamp, buckets, &total_rt);
+    if (req->time_only && !bucket_count) return false;
+
+    const char *app_id = req->time_only ? "" : req->device_id;
+    const char *install_id = req->time_only ? "" : req->install_id;
+
+    // 拼接签名字串与 hours JSON。/ Build joined signature fields and hours JSON.
+    char *joined = WR_ALLOC(2048u);
+    char *hours_json = WR_ALLOC(2560u);
+    if (!joined || !hours_json) {
+        free(joined);
+        free(hours_json);
         return false;
     }
 
-    char sm_trim[96];
-    utf8_prefix_chars(summary ? summary : "", 20u, sm_trim, sizeof(sm_trim));
+    int jn = snprintf(joined, 2048u, "%s_%s_%s_%s_0_%s_%u_0",
+                      req->vid, req->device_id, app_id, req->book_id, zone, (unsigned)total_rt);
+    bool ok = jn > 0 && (size_t)jn < 2048u;
+    size_t jpos = ok ? (size_t)jn : 0;
 
-    char sm_url[288];
-    if (sm_trim[0]) {
-        if (!url_encode_safe(sm_trim, sm_url, sizeof(sm_url))) return false;
+    hours_json[0] = '[';
+    size_t hpos = 1u;
+    for (size_t i = 0; ok && i < bucket_count; ++i) {
+        int jw = snprintf(joined + jpos, 2048u - jpos, "_%" PRId64 "_%s_%u_0",
+                          buckets[i].start_of_hour, zone, (unsigned)buckets[i].reading_time);
+        int hw = snprintf(hours_json + hpos, 2560u - hpos,
+                          "%s{\"startOfHour\":%" PRId64 ",\"timeZone\":\"%s\",\"readingTime\":%u,\"ttsTime\":0}",
+                          i == 0 ? "" : ",", buckets[i].start_of_hour, zone, (unsigned)buckets[i].reading_time);
+        if (jw <= 0 || jpos + (size_t)jw >= 2048u || hw <= 0 || hpos + (size_t)hw >= 2560u) {
+            ok = false;
+            break;
+        }
+        jpos += (size_t)jw;
+        hpos += (size_t)hw;
+    }
+    if (ok && hpos + 2u <= 2560u) {
+        hours_json[hpos++] = ']';
+        hours_json[hpos] = 0;
     } else {
-        sm_url[0] = 0;
+        ok = false;
     }
 
-    // Keys in strict alphabetical order: appId, b, c, ci, co, ct, pc, pr, ps, sm.
-    char query[1024];
-    int qlen = snprintf(query, sizeof(query),
-                        "appId=%s&b=%s&c=%s&ci=%u&co=%u&ct=%s&pc=%s&pr=%u&ps=%s&sm=%s",
-                        app_id, enc_b, enc_c, (unsigned)chapter_idx, (unsigned)chapter_offset,
-                        ts_str, enc_ps, (unsigned)progress, enc_ps, sm_url);
-    if (qlen <= 0 || (size_t)qlen >= sizeof(query)) return false;
-
-    uint32_t a = UINT32_C(0x15051505);
-    uint32_t b = UINT32_C(0x15051505);
-    size_t length = (size_t)qlen;
-    for (int idx = qlen - 1; idx > 0; idx -= 2) {
-        a = UINT32_C(0x7fffffff) & (a ^ ((uint32_t)(uint8_t)query[idx] << ((length - (size_t)idx) % 0x1eu)));
-        b = UINT32_C(0x7fffffff) & (b ^ ((uint32_t)(uint8_t)query[idx - 1] << ((size_t)idx % 0x1eu)));
+    char sig[65] = {0};
+    if (ok) {
+        char rnd_str[16], ts_str[32];
+        snprintf(rnd_str, sizeof(rnd_str), "%u", rnd);
+        snprintf(ts_str, sizeof(ts_str), "%" PRId64, req->now_timestamp);
+        const char *sign_parts[4] = { guest, rnd_str, ts_str, joined };
+        ok = book_weread_eink_sign(sign_parts, 4u, sig);
     }
-    char sig[16];
-    snprintf(sig, sizeof(sig), "%lx", (unsigned long)(a + b));
 
-    char sm_json[220];
-    if (!json_escape(sm_trim, sm_json, sizeof(sm_json))) return false;
+    char dev_esc[96], inst_esc[96], bid_esc[128], sm_esc[512];
+    if (ok) {
+        ok = json_escape(req->device_id, dev_esc, sizeof(dev_esc)) &&
+             json_escape(install_id, inst_esc, sizeof(inst_esc)) &&
+             json_escape(req->book_id, bid_esc, sizeof(bid_esc)) &&
+             json_escape(req->time_only ? "" : (req->summary ? req->summary : ""), sm_esc, sizeof(sm_esc));
+    }
 
-    int n = snprintf(out, out_cap,
-                     "{\"appId\":\"%s\",\"b\":\"%s\",\"c\":\"%s\",\"ci\":%u,\"co\":%u,"
-                     "\"sm\":\"%s\",\"pr\":%u,\"ct\":%s,\"ps\":\"%s\",\"pc\":\"%s\",\"s\":\"%s\"}",
-                     app_id, enc_b, enc_c, (unsigned)chapter_idx, (unsigned)chapter_offset,
-                     sm_json, (unsigned)progress, ts_str, enc_ps, enc_ps, sig);
-    return n > 0 && (size_t)n < out_cap;
+    if (ok) {
+        int n = -1;
+        if (req->time_only) {
+            n = snprintf(out, out_cap,
+                "{\"bookId\":\"%s\",\"bookVersion\":%u,\"appId\":\"\",\"deviceId\":\"%s\","
+                "\"installId\":\"\",\"summary\":\"\",\"progress\":0,\"currentProgress\":0,"
+                "\"autoTime\":0,\"isLecture\":0,\"isResendReadingInfo\":1,\"lectureTime\":0,"
+                "\"lectureTextTime\":0,\"novalTime\":0,\"ttsTime\":0,\"finish\":false,"
+                "\"risk\":0,\"readingTime\":%u,\"recordCreateTimeZone\":\"%s\","
+                "\"timestamp\":%" PRId64 ",\"random\":%u,\"hours\":%s,\"signature\":\"%s\"}",
+                bid_esc, (unsigned)req->book_version, dev_esc,
+                (unsigned)total_rt, zone, req->now_timestamp, rnd, hours_json, sig);
+        } else if (is_batch) {
+            n = snprintf(out, out_cap,
+                "{\"bookId\":\"%s\",\"bookVersion\":%u,\"hours\":%s,\"deviceId\":\"%s\","
+                "\"installId\":\"%s\",\"appId\":\"%s\",\"chapterUid\":%u,\"chapterIdx\":%u,"
+                "\"chapterOffset\":%u,\"summary\":\"%s\",\"readingTime\":%u,\"ttsTime\":0,"
+                "\"lectureTime\":0,\"lectureTextTime\":0,\"novalTime\":0,\"autoTime\":0,"
+                "\"isLecture\":0,\"risk\":0,\"isResendReadingInfo\":1,"
+                "\"timestamp\":%" PRId64 ",\"random\":%u,\"recordCreateTimeZone\":\"%s\",\"signature\":\"%s\"}",
+                bid_esc, (unsigned)req->book_version, hours_json, dev_esc,
+                inst_esc, dev_esc, (unsigned)req->chapter_uid, (unsigned)req->chapter_idx,
+                (unsigned)req->chapter_offset, sm_esc, (unsigned)total_rt,
+                req->now_timestamp, rnd, zone, sig);
+        } else {
+            n = snprintf(out, out_cap,
+                "{\"bookId\":\"%s\",\"bookVersion\":%u,\"hours\":%s,\"deviceId\":\"%s\","
+                "\"installId\":\"%s\",\"appId\":\"%s\",\"chapterUid\":%u,\"chapterIdx\":%u,"
+                "\"chapterOffset\":%u,\"summary\":\"%s\",\"readingTime\":%u,\"ttsTime\":0,"
+                "\"lectureTime\":0,\"lectureTextTime\":0,\"novalTime\":0,\"autoTime\":0,"
+                "\"isLecture\":0,\"risk\":0,\"reviewId\":\"\",\"voiceType\":-1,"
+                "\"chapterProgress\":0,\"wordCount\":0,\"isStoryFeed\":0,"
+                "\"timestamp\":%" PRId64 ",\"random\":%u,\"recordCreateTimeZone\":\"%s\",\"signature\":\"%s\"}",
+                bid_esc, (unsigned)req->book_version, hours_json, dev_esc,
+                inst_esc, dev_esc, (unsigned)req->chapter_uid, (unsigned)req->chapter_idx,
+                (unsigned)req->chapter_offset, sm_esc, (unsigned)total_rt,
+                req->now_timestamp, rnd, zone, sig);
+        }
+        ok = n > 0 && (size_t)n < out_cap;
+    }
+
+    free(joined);
+    free(hours_json);
+    return ok;
+}
+
+bool book_weread_build_eink_read_body(const book_weread_eink_report_t *req,
+                                      char *out, size_t out_cap) {
+    return build_single_book_json(req, false, out, out_cap);
+}
+
+bool book_weread_build_eink_batch_body(const book_weread_eink_report_t *req,
+                                       char *out, size_t out_cap) {
+    if (!req || !out || out_cap < 512u || !req->config_token || !*req->config_token) return false;
+    char *book_json = WR_ALLOC(out_cap);
+    if (!book_json) return false;
+    bool ok = build_single_book_json(req, true, book_json, out_cap);
+    if (ok) {
+        int64_t ts_ms = req->now_timestamp * 1000LL;
+        unsigned outer_rnd = req->outer_random % 1000u;
+        char outer_raw[256];
+        char outer_sig[65];
+        int rn = snprintf(outer_raw, sizeof(outer_raw), "%" PRId64 "%s%u", ts_ms, req->config_token, outer_rnd);
+        ok = rn > 0 && (size_t)rn < sizeof(outer_raw) &&
+             book_weread_sha256_hex((const uint8_t *)outer_raw, (size_t)rn, outer_sig);
+        if (ok) {
+            int n = snprintf(out, out_cap,
+                             "{\"books\":[%s],\"timestamp\":%" PRId64 ",\"random\":%u,\"signature\":\"%s\"}",
+                             book_json, ts_ms, outer_rnd, outer_sig);
+            ok = n > 0 && (size_t)n < out_cap;
+        }
+    }
+    free(book_json);
+    return ok;
 }

@@ -60,8 +60,8 @@ static const char *bound_resource(const char *root){
     if(root&&binding_owned(s_loaded)&&!strcmp(root,s_loaded->root))return s_loaded->resources;
     return NULL;
 }
-static struct {char *text,*roots;size_t len;} s_css;
-static void clear_css(void){free(s_css.text);free(s_css.roots);memset(&s_css,0,sizeof(s_css));}
+static struct {char *text,*roots,*res_text,*res_root;size_t len,res_len;} s_css;
+static void clear_css(void){free(s_css.text);free(s_css.roots);free(s_css.res_text);free(s_css.res_root);memset(&s_css,0,sizeof(s_css));}
 void book_weread_clear_prepared(void){WR_GUARD;weread_toc_free(&s_prepared_toc);s_prepared_id[0]=s_prepared_owner[0]=0;s_prepared_local=false;}
 bool book_weread_prepared(const char *id){WR_GUARD;
     const weread_auth_session_t *s=weread_auth_get_current_session();
@@ -284,16 +284,42 @@ static const char *chapter_css(size_t i,const char *validated_root,size_t *used)
     if(!have_res)paths->resource[0]=0;
     if(!have_ch)paths->chapter[0]=0;
     if(s_css.roots&&!strcmp(s_css.roots,paths->resource)&&!strcmp(s_css.roots+strlen(s_css.roots)+1,paths->chapter)){*used=s_css.len;return s_css.text;}
-    // 缓存只保留当前资源代次的CSS，避免每次映射遍历全部图片。/ Keep only the current resource generation's CSS, avoiding image-directory scans on each mapping.
-    clear_css();char *css=NULL;
-    if ((have_res&&!collect_css(paths->resource,&css,used,cap,0)) ||
-        (have_ch&&(!have_res||strcmp(paths->resource,paths->chapter))&&!collect_css(paths->chapter,&css,used,cap,0))) {free(css);return NULL;}
-    if(!css)css=wr_alloc(1);
-    if(!css)return NULL;
+    // 公共资源CSS按资源根独立缓存；切换章节只扫描本章节目录。/ Cache shared-resource CSS by resource root; chapter turns only scan the chapter directory.
+    bool res_hit=have_res&&s_css.res_root&&!strcmp(s_css.res_root,paths->resource);
+    char *res_buf=NULL,*ch_buf=NULL;size_t res_len=res_hit?s_css.res_len:0,ch_len=0;
+    if(have_res&&!res_hit&&!collect_css(paths->resource,&res_buf,&res_len,cap,0)){free(res_buf);clear_css();return NULL;}
+    size_t ch_cap=res_len<cap?cap-res_len:0;
+    if(have_ch&&(!have_res||strcmp(paths->resource,paths->chapter))&&ch_cap&&!collect_css(paths->chapter,&ch_buf,&ch_len,ch_cap,0)){
+        free(res_buf);free(ch_buf);clear_css();return NULL;
+    }
+    const char *res_src=res_hit?s_css.res_text:res_buf;
+    size_t total=res_len+ch_len;
+    char *css=wr_alloc(total+1);
+    if(!css){free(res_buf);free(ch_buf);clear_css();return NULL;}
+    if(res_len&&res_src)memcpy(css,res_src,res_len);
+    if(ch_len&&ch_buf)memcpy(css+res_len,ch_buf,ch_len);
+    css[total]=0;
+    free(ch_buf);
+    if(!res_hit){
+        free(s_css.res_text);free(s_css.res_root);s_css.res_text=NULL;s_css.res_root=NULL;s_css.res_len=0;
+        if(have_res){
+            size_t rlen_only=strlen(paths->resource)+1;
+            s_css.res_root=wr_alloc(rlen_only);
+            char *res_small=res_buf?wr_realloc(res_buf,res_len+1):NULL;
+            if(!res_buf){res_small=wr_alloc(1);if(res_small)res_small[0]=0;}
+            else if(!res_small)res_small=res_buf;
+            if(s_css.res_root&&res_small){memcpy(s_css.res_root,paths->resource,rlen_only);s_css.res_text=res_small;s_css.res_len=res_len;}
+            else{free(s_css.res_root);s_css.res_root=NULL;free(res_small?res_small:res_buf);}
+        }else{
+            free(res_buf);
+        }
+    }
     size_t rlen=strlen(paths->resource)+1,clen=strlen(paths->chapter)+1;
-    s_css.roots=wr_alloc(rlen+clen);if(!s_css.roots){free(css);return NULL;}
-    memcpy(s_css.roots,paths->resource,rlen);memcpy(s_css.roots+rlen,paths->chapter,clen);
-    char *small=wr_realloc(css,*used+1);s_css.text=small?small:css;s_css.len=*used;
+    char *new_roots=wr_alloc(rlen+clen);
+    if(!new_roots){free(css);clear_css();return NULL;}
+    memcpy(new_roots,paths->resource,rlen);memcpy(new_roots+rlen,paths->chapter,clen);
+    free(s_css.text);free(s_css.roots);
+    s_css.roots=new_roots;s_css.text=css;s_css.len=total;*used=total;
     return s_css.text;
 }
 typedef struct {
@@ -498,11 +524,15 @@ static esp_err_t map_bound(size_t i,bool to_cloud,uint32_t input,uint32_t *outpu
 }
 static esp_err_t detached_manifest(const char *id,uint32_t uid,uint32_t version,bool resource,
     char *root,size_t cap,cJSON **manifest) {
-    char leaf[64],path[512];
-    if (resource) strcpy(leaf,"resources.json");
-    else snprintf(leaf,sizeof(leaf),"chapter-%u.json",(unsigned)uid);
-    esp_err_t err = wr_cache_path(id,leaf,path,sizeof(path));
+    char path[512];
+    esp_err_t err = resource
+        ? wr_cache_path(id,"resources.json",path,sizeof(path))
+        : weread_chapter_manifest_path(id,uid,path,sizeof(path));
     if (err == ESP_OK) err = wr_read_json_primary(path,manifest);
+    if (!resource && err == ESP_ERR_NOT_FOUND &&
+        weread_chapter_legacy_manifest_path(id,uid,path,sizeof(path)) == ESP_OK) {
+        err = wr_read_json_primary(path,manifest);
+    }
     uint64_t stored_version = 0,stored_uid = 0;
     if (err == ESP_OK && (!wr_owner_matches(*manifest) || !wr_uint(*manifest,"bookVersion",&stored_version) ||
         (!resource && (!wr_uint(*manifest,"chapterUid",&stored_uid) || stored_uid != uid)))) err = ESP_ERR_INVALID_RESPONSE;

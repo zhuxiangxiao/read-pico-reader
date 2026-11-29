@@ -29,9 +29,9 @@ static esp_err_t transport(const char *url, const char *method, const char *head
     (void)body; (void)ctx;
     ++requests;
     if (response_status == 2012) {
-        if (strstr(url, "/weblogin")) {
+        if (strstr(url, "/login")) {
             *http_status = 200;
-            *out = strdup("{\"accessToken\":\"fixture-renewed-token\",\"refreshToken\":\"fixture-renewed-refresh\"}");
+            *out = strdup("{\"vid\":\"123\",\"accessToken\":\"fixture-renewed-token\",\"refreshToken\":\"fixture-renewed-refresh\"}");
             assert(*out); *bytes = strlen(*out); return ESP_OK;
         }
         assert(strstr(url, "/book/read") && !strcmp(method, "POST"));

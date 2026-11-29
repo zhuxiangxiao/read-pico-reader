@@ -25,6 +25,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #if defined(ESP_PLATFORM)
 // TF 为 FAT，无符号链接。/ TF uses FAT and has no symbolic links.
 #define lstat stat
@@ -33,16 +34,62 @@
 #if defined(ESP_PLATFORM)
 #include "esp_vfs_fat.h"
 #include "esp_timer.h"
+#include "read_pico_sd.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #else
 #include <sys/statvfs.h>
 #endif
 
 #define CHAPTER_LIMIT (4u * 1024u * 1024u)
 #define ARCHIVE_LIMIT (32u * 1024u * 1024u)
+#define WR_MEM_ARCHIVE_LIMIT (64u * 1024u)
+#define WR_STAGE_MAX_ENTRIES 16u
+#define WR_STAGE_MAX_BYTES (128u * 1024u)
+#define WR_FG_YIELD_BUDGET_MS 800u
 static weread_cancel_fn s_cancel;
 static void *s_cancel_ctx;
+static weread_fg_yield_fn s_fg_yield;
+static void *s_fg_yield_ctx;
+static WR_EXT_BSS char s_legacy_absent_id[64];
 void weread_chapter_set_cancel(weread_cancel_fn fn, void *ctx) { s_cancel = fn; s_cancel_ctx = ctx; }
+void weread_chapter_set_fg_yield(weread_fg_yield_fn fn, void *ctx) { s_fg_yield = fn; s_fg_yield_ctx = ctx; }
 static bool cancelled(void) { return s_cancel && s_cancel(s_cancel_ctx); }
+static void yield_pause_ms(unsigned ms) {
+#if defined(ESP_PLATFORM)
+    vTaskDelay(pdMS_TO_TICKS(ms ? ms : 1));
+#else
+    struct timespec ts = {ms / 1000u, (long)(ms % 1000u) * 1000000L};
+    nanosleep(&ts, NULL);
+#endif
+}
+static void yield_for_fg(bool preload, uint32_t uid, uint32_t *budget_ms) {
+    if (!preload || !s_fg_yield || !budget_ms) return;
+    while (*budget_ms > 0 && !cancelled() && s_fg_yield(s_fg_yield_ctx, uid)) {
+        unsigned step = *budget_ms >= 15u ? 15u : *budget_ms;
+        yield_pause_ms(step);
+        *budget_ms -= step;
+    }
+}
+esp_err_t weread_chapter_manifest_path(const char *book_id, uint32_t uid, char *out, size_t cap) {
+    if (!book_id || !uid || !out || !cap) return ESP_ERR_INVALID_ARG;
+    char leaf[32];
+    snprintf(leaf, sizeof(leaf), "M/%02X/%X.JSN", (unsigned)((uid >> 4) & 0xFFu), (unsigned)uid);
+    return wr_cache_path(book_id, leaf, out, cap);
+}
+esp_err_t weread_chapter_legacy_manifest_path(const char *book_id, uint32_t uid, char *out, size_t cap) {
+    if (!book_id || !uid || !out || !cap) return ESP_ERR_INVALID_ARG;
+    char leaf[48];
+    snprintf(leaf, sizeof(leaf), "chapter-%u.json", (unsigned)uid);
+    return wr_cache_path(book_id, leaf, out, cap);
+}
+void weread_chapter_set_legacy_flat_absent(const char *book_id, bool absent) { WR_GUARD;
+    if (!absent || !book_id || !*book_id) {
+        if (!book_id || !*book_id || !strcmp(s_legacy_absent_id, book_id)) s_legacy_absent_id[0] = 0;
+        return;
+    }
+    (void)wr_copy(s_legacy_absent_id, sizeof(s_legacy_absent_id), book_id);
+}
 static uint64_t number(const cJSON *o, const char *key) { uint64_t n = 0; wr_uint(o, key, &n); return n; }
 
 static bool has_uri_scheme_or_drive(const char *s) {
@@ -193,25 +240,82 @@ static void remove_tree(const char *path, unsigned depth) {
     }
     closedir(dir); rmdir(path);
 }
-static uint32_t version(const char *id) {
+static uint32_t version_locked(const char *id) {
     uint32_t v = weread_shelf_book_version(id);
     if (v) return v;
-    if(book_weread_cached_version(id,&v))return v;
+    if (book_weread_cached_version(id, &v)) return v;
+    return 0;
+}
+static uint32_t version(const char *id) {
+    uint32_t v = version_locked(id);
+    if (v) return v;
     weread_toc_t toc = {0};
     if (weread_toc_load(id, &toc) == ESP_OK && toc.book_version) v = toc.book_version;
     weread_toc_free(&toc); return v;
 }
-static esp_err_t manifest(const char *id, uint32_t uid, bool res, cJSON **out) {
-    char leaf[64], path[512]; *out = NULL;
-    if (res) strcpy(leaf, "resources.json"); else snprintf(leaf, sizeof(leaf), "chapter-%u.json", (unsigned)uid);
-    esp_err_t err = wr_cache_path(id, leaf, path, sizeof(path));
+static void snapshot_chapter_env(const char *id, char vid[WEREAD_VID_MAX_LEN], uint32_t *ver,
+                                 char storage_root[256], bool *legacy_absent) {
+    vid[0] = 0;
+    *ver = 0;
+    storage_root[0] = 0;
+    *legacy_absent = false;
+    bool need_toc = false;
+    {
+        WR_GUARD;
+        const weread_auth_session_t *s = weread_auth_get_current_session();
+        if (s && s->vid[0]) (void)wr_copy(vid, WEREAD_VID_MAX_LEN, s->vid);
+        const char *sr = weread_auth_get_storage_root();
+        if (sr) (void)wr_copy(storage_root, 256, sr);
+        *legacy_absent = s_legacy_absent_id[0] && !strcmp(s_legacy_absent_id, id);
+        *ver = version_locked(id);
+        if (!*ver) need_toc = true;
+    }
+    if (need_toc) {
+        weread_toc_t toc = {0};
+        if (weread_toc_load(id, &toc) == ESP_OK && toc.book_version) *ver = toc.book_version;
+        weread_toc_free(&toc);
+    }
+}
+static esp_err_t format_cache_path(const char *storage_root, const char *id, const char *leaf, char *out, size_t cap) {
+    if (!storage_root || !*storage_root || !out || !cap || !wr_valid_id(id) || !leaf || !*leaf ||
+        strstr(leaf, "..") || *leaf == '/' || strchr(leaf, '\\')) return ESP_ERR_INVALID_ARG;
+    int n = snprintf(out, cap, "%s/cache/%s/%s", storage_root, id, leaf);
+    return n >= 0 && (size_t)n < cap ? ESP_OK : ESP_ERR_INVALID_SIZE;
+}
+static esp_err_t manifest_core(const char *id, uint32_t uid, bool res, bool allow_legacy_fallback,
+                               const char *vid, uint32_t ver, const char *storage_root, bool legacy_absent,
+                               cJSON **out) {
+    char path[512]; *out = NULL;
+    if (!vid || !*vid || !storage_root || !*storage_root) return ESP_ERR_INVALID_RESPONSE;
+    char leaf[48];
+    if (res) {
+        wr_copy(leaf, sizeof(leaf), "resources.json");
+    } else {
+        if (!uid) return ESP_ERR_INVALID_ARG;
+        snprintf(leaf, sizeof(leaf), "M/%02X/%X.JSN", (unsigned)((uid >> 4) & 0xFFu), (unsigned)uid);
+    }
+    esp_err_t err = format_cache_path(storage_root, id, leaf, path, sizeof(path));
     if (err == ESP_OK) err = wr_read_json(path, out);
-    if (err == ESP_OK && (!wr_owner_matches(*out) || number(*out, "bookVersion") != version(id) ||
+    if (!res && allow_legacy_fallback && err == ESP_ERR_NOT_FOUND && !legacy_absent) {
+        snprintf(leaf, sizeof(leaf), "chapter-%u.json", (unsigned)uid);
+        if (format_cache_path(storage_root, id, leaf, path, sizeof(path)) == ESP_OK) {
+            err = wr_read_json(path, out);
+        }
+    }
+    const char *m_vid = wr_string(*out, "vid");
+    if (err == ESP_OK && (!m_vid || strcmp(m_vid, vid) || number(*out, "bookVersion") != ver ||
         (!res && number(*out, "chapterUid") != uid))) err = ESP_ERR_INVALID_RESPONSE;
     const char *root = wr_string(*out, "root");
     if (err == ESP_OK && (!root || !*root || strstr(root, "..") || root[0] == '/' || strchr(root, '\\'))) err = ESP_ERR_INVALID_RESPONSE;
     if (err != ESP_OK) { cJSON_Delete(*out); *out = NULL; }
     return err;
+}
+static esp_err_t manifest(const char *id, uint32_t uid, bool res, cJSON **out) {
+    const weread_auth_session_t *s = weread_auth_get_current_session();
+    const char *vid = s ? s->vid : "";
+    const char *sr = weread_auth_get_storage_root();
+    bool legacy_absent = s_legacy_absent_id[0] && !strcmp(s_legacy_absent_id, id);
+    return manifest_core(id, uid, res, true, vid, version(id), sr, legacy_absent, out);
 }
 static esp_err_t directory(const char *id, uint32_t uid, bool res, char *out, size_t cap) {
     cJSON *m = NULL;
@@ -275,14 +379,23 @@ static bool extract(void *ctx, const char *name, const uint8_t *bytes, size_t n,
         struct stat st;
         if (!stat(path, &st)) { x->error = ESP_ERR_INVALID_RESPONSE; goto fail; }
         wr_copy(x->last_path, sizeof(x->last_path), path);
-        x->file = fopen(path, "wb"); if (!x->file) { x->error = ESP_FAIL; goto fail; }
+        errno = 0;
+        x->file = fopen(path, "wb"); if (!x->file) { x->error = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL; goto fail; }
         (void)setvbuf(x->file, x->vbuf, _IOFBF, sizeof(x->vbuf));
         wr_copy(x->name, sizeof(x->name), name);
     }
-    if (!x->file || strcmp(name, x->name) || fwrite(bytes, 1, n, x->file) != n) { x->error = ESP_FAIL; goto fail; }
+    errno = 0;
+    if (!x->file || strcmp(name, x->name) || fwrite(bytes, 1, n, x->file) != n) {
+        x->error = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL;
+        goto fail;
+    }
     if (offset + n == total) {
-        bool ok = !fflush(x->file); if (fclose(x->file)) ok = false; x->file = NULL;
-        if (!ok) { x->error = ESP_FAIL; goto fail; }
+        errno = 0;
+        bool ok = !fflush(x->file);
+        int flush_err = errno;
+        if (fclose(x->file)) { ok = false; if (!flush_err) flush_err = errno; }
+        x->file = NULL;
+        if (!ok) { x->error = flush_err == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL; goto fail; }
         ++x->completed;
         x->last_path[0] = 0;
     }
@@ -325,6 +438,37 @@ static void note_id(char out[24], const char *source, const char *fragment) {
     // 保留解析器对noteref回链的过滤。/ Retain the parser's noteref backlink filter.
     snprintf(out,24,"%s%016" PRIx64,!strncmp(fragment,"noteref",7)?"noteref":"w",hash);
 }
+static bool wrepub_archive_name(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || !cap) return false;
+    const char *after = NULL;
+    if (!strncasecmp(raw, "https://res.weread.qq.com/wrepub/", 33)) after = raw + 33;
+    else if (!strncasecmp(raw, "http://res.weread.qq.com/wrepub/", 32)) after = raw + 32;
+    else if (!strncasecmp(raw, "//res.weread.qq.com/wrepub/", 27)) after = raw + 27;
+    if (!after || !*after) return false;
+
+    const char *end = strpbrk(after, "?#");
+    size_t raw_len = end ? (size_t)(end - after) : strlen(after);
+    char decoded[256];
+    size_t used = 0;
+    for (size_t i = 0; i < raw_len; ++i) {
+        unsigned char c = (unsigned char)after[i];
+        if (c == '%') {
+            int hi = i + 2 < raw_len ? hex_nibble((unsigned char)after[i + 1]) : -1;
+            int lo = hi >= 0 ? hex_nibble((unsigned char)after[i + 2]) : -1;
+            if (hi < 0 || lo < 0) return false;
+            c = (unsigned char)((hi << 4) | lo);
+            i += 2;
+        }
+        if (c < 0x20u || c == 0x7Fu || c == '/' || c == '\\') return false;
+        if (used + 1 >= sizeof(decoded)) return false;
+        decoded[used++] = (char)c;
+    }
+    decoded[used] = 0;
+    if (!used || !strcmp(decoded, ".") || !strcmp(decoded, "..")) return false;
+    int n = snprintf(out, cap, "wrepub/%s", decoded);
+    return n > 0 && (size_t)n < cap;
+}
+
 static bool append_html(FILE *f, const char *data, size_t len, const char *source, const cJSON *files, size_t *total, position_writer_t *map) {
     size_t start = 0; bool tag = false;
     for (size_t i = 0; i < len; ++i) {
@@ -356,8 +500,9 @@ static bool append_html(FILE *f, const char *data, size_t len, const char *sourc
                 !append(f,alias,strlen(alias),total)||!append(f,"\"",1,total))return false;
             start=j;i=j-1;continue;
         }
-        bool relative=raw[0]!='#'&&weread_resource_path(source,raw,normalized,sizeof(normalized));
-        const char *fragment=k==4?strchr(raw,'#'):NULL;
+        bool wrepub = (k == 3) && wrepub_archive_name(raw, normalized, sizeof(normalized));
+        bool relative = wrepub || (raw[0] != '#' && weread_resource_path(source, raw, normalized, sizeof(normalized)));
+        const char *fragment = (k == 4 && !wrepub) ? strchr(raw, '#') : NULL;
         if(fragment&&fragment[1]) {
             char decoded[512];
             const char *target=NULL;
@@ -469,80 +614,475 @@ static esp_err_t background_image(const char *data,size_t len,const char *source
     }
     return ESP_OK;
 }
+static bool ends_with_ci(const char *s, const char *suffix) {
+    size_t sl = strlen(s), xl = strlen(suffix);
+    return sl >= xl && !strcasecmp(s + sl - xl, suffix);
+}
+
+static bool html_ext(const char *name) {
+    return ends_with_ci(name, ".xhtml") || ends_with_ci(name, ".html") || ends_with_ci(name, ".htm");
+}
+
+static bool stem_matches_uid(const char *rel, const char *uid_str) {
+    const char *base = strrchr(rel, '/');
+    base = base ? base + 1 : rel;
+    const char *dot = strrchr(base, '.');
+    size_t stem_len = dot ? (size_t)(dot - base) : strlen(base);
+    size_t ulen = strlen(uid_str);
+    return stem_len == ulen && !memcmp(base, uid_str, ulen);
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+typedef struct {
+    char **items;
+    size_t count, cap;
+} file_scan_t;
+
+static void scan_dir_files(const char *root, const char *rel_prefix, unsigned depth, file_scan_t *out) {
+    if (depth > 4u || out->count >= out->cap) return;
+    char *dir_path = wr_alloc(1024);
+    if (!dir_path) return;
+    if (rel_prefix[0] ? join(root, rel_prefix, dir_path, 1024) != ESP_OK : !wr_copy(dir_path, 1024, root)) {
+        free(dir_path); return;
+    }
+    DIR *d = opendir(dir_path);
+    free(dir_path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) && out->count < out->cap) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        if (!rel_prefix[0] && (!strcmp(ent->d_name, "_wr") || !strcmp(ent->d_name, "wrepub") ||
+            !strcmp(ent->d_name, "info.txt") || !strcmp(ent->d_name, "body.html") ||
+            !strcmp(ent->d_name, "position.map") || !strcmp(ent->d_name, "archive.part") ||
+            !strcmp(ent->d_name, "chapter_res.tar"))) continue;
+        char *rel = wr_alloc(512);
+        char *full = wr_alloc(1024);
+        if (!rel || !full) { free(rel); free(full); break; }
+        int rn = rel_prefix[0]
+            ? snprintf(rel, 512, "%s/%s", rel_prefix, ent->d_name)
+            : snprintf(rel, 512, "%s", ent->d_name);
+        if (rn > 0 && rn < 512 && join(root, rel, full, 1024) == ESP_OK) {
+            struct stat st;
+            if (!lstat(full, &st)) {
+                if (S_ISDIR(st.st_mode)) {
+                    scan_dir_files(root, rel, depth + 1u, out);
+                    free(rel);
+                } else if (S_ISREG(st.st_mode)) {
+                    out->items[out->count++] = rel;
+                } else {
+                    free(rel);
+                }
+            } else {
+                free(rel);
+            }
+        } else {
+            free(rel);
+        }
+        free(full);
+    }
+    closedir(d);
+}
+
+typedef struct {
+    char *name;
+    uint8_t *data;
+    size_t size;
+} staged_entry_t;
+
+typedef struct {
+    staged_entry_t items[WR_STAGE_MAX_ENTRIES];
+    size_t count, total_bytes;
+} staged_entries_t;
+
+static void staged_free(staged_entries_t *s) {
+    if (!s) return;
+    for (size_t i = 0; i < s->count; ++i) {
+        free(s->items[i].name);
+        free(s->items[i].data);
+    }
+    memset(s, 0, sizeof(*s));
+}
+
+static const staged_entry_t *staged_find(const staged_entries_t *s, const char *name) {
+    if (!s || !name) return NULL;
+    for (size_t i = 0; i < s->count; ++i) {
+        if (!strcmp(s->items[i].name, name)) return &s->items[i];
+    }
+    return NULL;
+}
+
+static cJSON *synthesize_fallback_files(const staged_entries_t *staged, const char *root, bool root_created,
+    const char *id, uint32_t uid, const char *format, esp_err_t *err_out) {
+    *err_out = ESP_OK;
+    char **buf = wr_alloc(128u * sizeof(*buf));
+    if (!buf) { *err_out = ESP_ERR_NO_MEM; return NULL; }
+    file_scan_t scan = { .items = buf, .count = 0, .cap = 128u };
+    if (staged) {
+        for (size_t i = 0; i < staged->count && scan.count < scan.cap; ++i) {
+            const char *nm = staged->items[i].name;
+            if (!strcmp(nm, "info.txt")) continue;
+            size_t len = strlen(nm) + 1u;
+            char *copy = wr_alloc(len);
+            if (!copy) {
+                for (size_t j = 0; j < scan.count; ++j) free(scan.items[j]);
+                free(buf);
+                *err_out = ESP_ERR_NO_MEM;
+                return NULL;
+            }
+            memcpy(copy, nm, len);
+            scan.items[scan.count++] = copy;
+        }
+    }
+    if (root_created) scan_dir_files(root, "", 0, &scan);
+
+    cJSON *files = cJSON_CreateArray();
+    if (!files) {
+        for (size_t i = 0; i < scan.count; ++i) free(scan.items[i]);
+        free(buf);
+        *err_out = ESP_ERR_NO_MEM;
+        return NULL;
+    }
+
+    if (!strcmp(format, "txt")) {
+        char cand1[96], cand2[96], cand3[96], prefix[96];
+        snprintf(cand1, sizeof(cand1), "%s_%u_o", id, (unsigned)uid);
+        snprintf(cand2, sizeof(cand2), "%s_%u", id, (unsigned)uid);
+        snprintf(cand3, sizeof(cand3), "%s_%u.txt", id, (unsigned)uid);
+        snprintf(prefix, sizeof(prefix), "%s_%u_", id, (unsigned)uid);
+        const char *pick = NULL;
+        for (size_t i = 0; i < scan.count && !pick; ++i) {
+            if (!strcmp(scan.items[i], cand1) || !strcmp(scan.items[i], cand2) || !strcmp(scan.items[i], cand3)) {
+                pick = scan.items[i];
+            }
+        }
+        for (size_t i = 0; i < scan.count && !pick; ++i) {
+            if (!strncmp(scan.items[i], prefix, strlen(prefix))) pick = scan.items[i];
+        }
+        if (pick) {
+            cJSON *s = cJSON_CreateString(pick);
+            if (!s || !cJSON_AddItemToArray(files, s)) { cJSON_Delete(s); *err_out = ESP_ERR_NO_MEM; }
+        }
+    } else {
+        if (scan.count > 1u) qsort(scan.items, scan.count, sizeof(char *), cmp_str_ptr);
+        char uid_str[24]; snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)uid);
+        const char *uid_match = NULL;
+        for (size_t i = 0; i < scan.count; ++i) {
+            if (html_ext(scan.items[i]) && stem_matches_uid(scan.items[i], uid_str)) {
+                uid_match = scan.items[i]; break;
+            }
+        }
+        if (uid_match) {
+            cJSON *s = cJSON_CreateString(uid_match);
+            if (!s || !cJSON_AddItemToArray(files, s)) { cJSON_Delete(s); *err_out = ESP_ERR_NO_MEM; }
+        } else {
+            for (size_t i = 0; i < scan.count; ++i) {
+                if (!html_ext(scan.items[i])) continue;
+                cJSON *s = cJSON_CreateString(scan.items[i]);
+                if (!s || !cJSON_AddItemToArray(files, s)) { cJSON_Delete(s); *err_out = ESP_ERR_NO_MEM; break; }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < scan.count; ++i) free(scan.items[i]);
+    free(buf);
+    if (*err_out != ESP_OK) { cJSON_Delete(files); return NULL; }
+    return files;
+}
+
+static bool normalize_txt_utf8(char **data_io, size_t *len_io) {
+    uint8_t *d = (uint8_t *)*data_io;
+    size_t len = *len_io;
+    if (!d || !len) return true;
+    if (len >= 3u && d[0] == 0xEFu && d[1] == 0xBBu && d[2] == 0xBFu) {
+        memmove(d, d + 3u, len - 3u);
+        len -= 3u;
+        d[len] = 0;
+        *len_io = len;
+        return true;
+    }
+    bool le = len >= 2u && d[0] == 0xFFu && d[1] == 0xFEu;
+    bool be = len >= 2u && d[0] == 0xFEu && d[1] == 0xFFu;
+    if (!le && !be) return true;
+
+    size_t units = (len - 2u) / 2u;
+    size_t cap = units * 3u + 4u;
+    if (cap > CHAPTER_LIMIT) return false;
+    char *out = wr_alloc(cap);
+    if (!out) return false;
+
+    size_t o = 0;
+    const uint8_t *p = d + 2u;
+    for (size_t i = 0; i < units; ++i) {
+        uint16_t u1 = le ? ((uint16_t)p[0] | ((uint16_t)p[1] << 8)) : (((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+        p += 2u;
+        uint32_t cp = u1;
+        if (u1 >= 0xD800u && u1 <= 0xDBFFu && i + 1u < units) {
+            uint16_t u2 = le ? ((uint16_t)p[0] | ((uint16_t)p[1] << 8)) : (((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+            if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                cp = 0x10000u + (((uint32_t)(u1 - 0xD800u) << 10) | (uint32_t)(u2 - 0xDC00u));
+                p += 2u;
+                ++i;
+            }
+        }
+        if (cp <= 0x7Fu) {
+            out[o++] = (char)cp;
+        } else if (cp <= 0x7FFu) {
+            out[o++] = (char)(0xC0u | (cp >> 6));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp <= 0xFFFFu) {
+            out[o++] = (char)(0xE0u | (cp >> 12));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[o++] = (char)(0xF0u | (cp >> 18));
+            out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[o] = 0;
+    free(*data_io);
+    *data_io = out;
+    *len_io = o;
+    return true;
+}
+
+typedef struct {
+    weread_book_t b;
+    char id[64];
+    char leaf[128],root[512],parent[512],path[600],url[1024],json[4096];
+    weread_download_info_t response;
+    extract_t x;
+    uint8_t password[256];
+    char archive_vbuf[8192];
+    staged_entries_t staged;
+    uint32_t version, uid, fg_budget_ms;
+    bool common, root_created, preload;
+} chapter_download_work_t;
+
+static void release_chapter_work(chapter_download_work_t **p) {
+    if (*p) {
+        staged_free(&(*p)->staged);
+        weread_secure_zero(*p, sizeof(**p));
+    }
+    wr_release(p);
+}
+
+static esp_err_t ensure_chapter_root(chapter_download_work_t *w) {
+    if (w->root_created) return ESP_OK;
+    if (w->common) {
+        snprintf(w->leaf, sizeof(w->leaf), "res/v%u-c%u", (unsigned)w->version, (unsigned)w->uid);
+    } else {
+        snprintf(w->leaf, sizeof(w->leaf), "C/%02X/%X", (unsigned)((w->uid >> 4) & 0xFFu), (unsigned)w->uid);
+    }
+    if (wr_cache_path(w->id, w->leaf, w->parent, sizeof(w->parent)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
+    char *slash = strrchr(w->parent, '/'); *slash = 0;
+    esp_err_t err = wr_mkdirs(w->parent);
+    if (err != ESP_OK) return err;
+    bool made = false;
+    for (unsigned gen = 1; gen <= 1024; ++gen) {
+        if (w->common) {
+            snprintf(w->leaf, sizeof(w->leaf), "res/v%u-c%u-g%u", (unsigned)w->version, (unsigned)w->uid, gen);
+        } else {
+            snprintf(w->leaf, sizeof(w->leaf), "C/%02X/%X.%X", (unsigned)((w->uid >> 4) & 0xFFu), (unsigned)w->uid, gen);
+        }
+        if (wr_cache_path(w->id, w->leaf, w->root, sizeof(w->root)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
+        if (!mkdir(w->root, 0700)) { made = true; break; }
+        if (errno != EEXIST) return ESP_FAIL;
+    }
+    if (!made) return ESP_ERR_INVALID_SIZE;
+    w->root_created = true;
+    wr_copy(w->x.root, sizeof(w->x.root), w->root);
+    return ESP_OK;
+}
+
+static FILE *open_spill_archive(void *ctx) {
+    chapter_download_work_t *w = ctx;
+    if (ensure_chapter_root(w) != ESP_OK) return NULL;
+    if (join(w->root, "archive.part", w->path, sizeof(w->path)) != ESP_OK) return NULL;
+    FILE *f = fopen(w->path, "w+b");
+    if (f) (void)setvbuf(f, w->archive_vbuf, _IOFBF, sizeof(w->archive_vbuf));
+    return f;
+}
+
+typedef struct {
+    chapter_download_work_t *w;
+    esp_err_t error;
+} extract_staged_ctx_t;
+
+static bool extract_file_with_yield(void *ctx, const char *name, const uint8_t *bytes, size_t n, size_t offset, size_t total) {
+    chapter_download_work_t *w = ctx;
+    bool ok = extract(&w->x, name, bytes, n, offset, total);
+    if (ok && offset + n == total) yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
+    return ok;
+}
+
+static bool extract_staged_entry(void *ctx, const char *name, const uint8_t *data, size_t size) {
+    extract_staged_ctx_t *sc = ctx;
+    chapter_download_work_t *w = sc->w;
+    if (cancelled()) return false;
+    if (!strcmp(name, "body.html") || !strcmp(name, "position.map") ||
+        !strcmp(name, "archive.part") || !valid_archive_name(name) ||
+        staged_find(&w->staged, name)) {
+        sc->error = ESP_ERR_INVALID_RESPONSE;
+        return false;
+    }
+    bool stageable = !w->common &&
+        w->staged.count < WR_STAGE_MAX_ENTRIES &&
+        size <= WR_STAGE_MAX_BYTES - w->staged.total_bytes &&
+        (!strcmp(name, "info.txt") || !strcmp(w->b.format, "txt") || html_ext(name));
+    if (stageable) {
+        size_t nlen = strlen(name) + 1u;
+        char *nm = wr_alloc(nlen);
+        uint8_t *buf = wr_alloc(size ? size + 1u : 1u);
+        if (!nm || !buf) {
+            free(nm); free(buf);
+            sc->error = ESP_ERR_NO_MEM;
+            return false;
+        }
+        memcpy(nm, name, nlen);
+        if (size) memcpy(buf, data, size);
+        buf[size] = 0;
+        w->staged.items[w->staged.count++] = (staged_entry_t){ .name = nm, .data = buf, .size = size };
+        w->staged.total_bytes += size;
+        return true;
+    }
+    esp_err_t rerr = ensure_chapter_root(w);
+    if (rerr != ESP_OK) { sc->error = rerr; return false; }
+    bool ok = extract(&w->x, name, data, size, 0, size);
+    if (!ok && w->x.error != ESP_OK) sc->error = w->x.error;
+    if (ok) yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
+    return ok;
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline))
 #endif
-static esp_err_t assemble(const char *root, const char *id, uint32_t uid, uint32_t version, const char *format) {
-    char path[1024]; if (join(root, "info.txt", path, sizeof(path)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
-    cJSON *info = NULL; esp_err_t err = wr_read_json(path, &info);
-    if (err != ESP_OK) ESP_LOGW("weread", "assemble info read err=%d", (int)err);
-    const char *info_id = wr_string(info, "bookId");
-    if (err == ESP_OK && (!info_id || strcmp(info_id, id))) {
-        ESP_LOGW("weread", "assemble bookId mismatch info=%s want=%s", info_id ? info_id : "(null)", id);
-        err = ESP_ERR_INVALID_RESPONSE;
-    }
-    if (err == ESP_OK && cJSON_HasObjectItem(info,"bookVersion") && number(info, "bookVersion") != version) err = WEREAD_ERR_VERSION;
-    cJSON *top_files = cJSON_GetObjectItemCaseSensitive(info, "files");
-    cJSON *files = top_files, *entry, *matched = NULL;
-    cJSON *chapters = cJSON_GetObjectItemCaseSensitive(info, "chapters");
-    if (cJSON_IsArray(chapters)) {
-        files = NULL;
-        cJSON_ArrayForEach(entry, chapters)
-            if (number(entry, "chapterUid") == uid) { matched = entry; files = cJSON_GetObjectItemCaseSensitive(entry, "files"); break; }
-        if (!files && cJSON_IsArray(top_files)) files = top_files;
-    }
-    if (err == ESP_OK && !files && matched && !strcmp(format, "txt")) {
-        // 真实微信读书 TXT 章节包 info.txt 常省略 files，正文文件名固定为 <bookId>_<chapterUid>_o。
-        // Real WeRead TXT archives often omit "files" in info.txt; the extracted file is <bookId>_<chapterUid>_o.
-        char txt_leaf[96];
-        snprintf(txt_leaf, sizeof(txt_leaf), "%s_%u_o", id, (unsigned)uid);
-        cJSON *synth = cJSON_CreateArray();
-        cJSON *item = synth ? cJSON_CreateString(txt_leaf) : NULL;
-        if (!synth || !item || !cJSON_AddItemToArray(synth, item)) {
-            cJSON_Delete(item);
-            cJSON_Delete(synth);
-            err = ESP_ERR_NO_MEM;
-        } else {
-            cJSON_AddItemToObject(matched, "files", synth);
-            files = synth;
+static esp_err_t assemble_work(chapter_download_work_t *w, const char *id, uint32_t uid, uint32_t version, const char *format) {
+    const staged_entries_t *staged = &w->staged;
+    char path[1024];
+    cJSON *info = NULL;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    const staged_entry_t *info_ent = staged_find(staged, "info.txt");
+    if (info_ent) {
+        if (!info_ent->size || info_ent->size > WEREAD_JSON_LIMIT) err = ESP_ERR_INVALID_SIZE;
+        else {
+            info = wr_parse_json((const char *)info_ent->data, info_ent->size + 1u);
+            err = info ? ESP_OK : (wr_memory_failed() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE);
         }
+    } else if (w->root_created) {
+        if (join(w->root, "info.txt", path, sizeof(path)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
+        err = wr_read_json(path, &info);
+    }
+    cJSON *files = NULL, *matched = NULL, *entry = NULL;
+    if (err == ESP_OK) {
+        const char *info_id = wr_string(info, "bookId");
+        if (!info_id || strcmp(info_id, id)) {
+            ESP_LOGW("weread", "assemble bookId mismatch info=%s want=%s", info_id ? info_id : "(null)", id);
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (err == ESP_OK && cJSON_HasObjectItem(info, "bookVersion") && number(info, "bookVersion") != version) {
+            err = WEREAD_ERR_VERSION;
+        }
+        cJSON *top_files = cJSON_GetObjectItemCaseSensitive(info, "files");
+        files = top_files;
+        cJSON *chapters = cJSON_GetObjectItemCaseSensitive(info, "chapters");
+        if (cJSON_IsArray(chapters)) {
+            files = NULL;
+            cJSON_ArrayForEach(entry, chapters) {
+                if (number(entry, "chapterUid") == uid) {
+                    matched = entry;
+                    files = cJSON_GetObjectItemCaseSensitive(entry, "files");
+                    break;
+                }
+            }
+            if (!files && cJSON_IsArray(top_files)) files = top_files;
+        }
+        if (err == ESP_OK && !files && matched && !strcmp(format, "txt")) {
+            files = synthesize_fallback_files(staged, w->root, w->root_created, id, uid, "txt", &err);
+            if (err == ESP_OK && files) cJSON_AddItemToObject(matched, "files", files);
+        }
+    } else if (err == ESP_ERR_NOT_FOUND) {
+        // 无 info.txt 时按 E-Ink 2.1.2 规则回退匹配归档内正文文件。/ Fallback cleanly when info.txt is omitted.
+        info = cJSON_CreateObject();
+        if (!info) err = ESP_ERR_NO_MEM;
+        else {
+            files = synthesize_fallback_files(staged, w->root, w->root_created, id, uid, format, &err);
+            if (err == ESP_OK && files) cJSON_AddItemToObject(info, "files", files);
+        }
+    } else {
+        ESP_LOGW("weread", "assemble info read err=%d", (int)err);
     }
     if (err == ESP_OK && (!cJSON_IsArray(files) || cJSON_GetArraySize(files) < 1 || cJSON_GetArraySize(files) > 128)) {
         ESP_LOGW("weread", "assemble files invalid uid=%u fmt=%s files=%d",
             (unsigned)uid, format, cJSON_IsArray(files) ? cJSON_GetArraySize(files) : -1);
         err = ESP_ERR_INVALID_RESPONSE;
     }
+    if (err == ESP_OK) {
+        yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
+        if (cancelled()) err = ESP_ERR_INVALID_STATE;
+    }
+    if (err == ESP_OK) err = ensure_chapter_root(w);
     FILE *f = NULL;
     position_writer_t map = {0};
     char *io_vbuf = NULL;
     if (err == ESP_OK) {
         io_vbuf = wr_alloc(8192);
-        join(root, "body.html", path, sizeof(path)); f = fopen(path, "wb"); if (!f) err = ESP_FAIL;
+        join(w->root, "body.html", path, sizeof(path)); f = fopen(path, "wb"); if (!f) err = ESP_FAIL;
         else if (io_vbuf) (void)setvbuf(f, io_vbuf, _IOFBF, 4096);
-        join(root, "position.map", path, sizeof(path)); map.file = fopen(path, "wb");
+        join(w->root, "position.map", path, sizeof(path)); map.file = fopen(path, "wb");
         if (map.file && io_vbuf) (void)setvbuf(map.file, io_vbuf + 4096, _IOFBF, 4096);
         weread_position_header_t header = {0};
         if (!map.file || fwrite(&header, sizeof(header), 1, map.file) != 1) err = ESP_FAIL;
     }
     size_t total = 0;
     if (err == ESP_OK) cJSON_ArrayForEach(entry, files) {
+        yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
         if (!cJSON_IsString(entry) || cancelled()) { err = ESP_ERR_INVALID_STATE; break; }
         char normalized[512], mapped[48];
         const char *disk = weread_resource_path(NULL, entry->valuestring, normalized, sizeof(normalized))
             ? weread_chapter_storage_path(normalized, mapped) : NULL;
         if (!disk || !strcmp(normalized, "body.html") || !strcmp(normalized, "position.map") ||
-            join(root, disk, path, sizeof(path)) != ESP_OK) {
+            join(w->root, disk, path, sizeof(path)) != ESP_OK) {
             ESP_LOGW("weread", "assemble bad path=%s", entry->valuestring);
             err = ESP_ERR_INVALID_RESPONSE; break;
         }
         char *data = NULL; size_t len = 0;
-        err = read_file(path, &data, &len);
+        const staged_entry_t *se = staged_find(staged, normalized);
+        if (se) {
+            data = wr_alloc(se->size + 1u);
+            if (!data) err = ESP_ERR_NO_MEM;
+            else {
+                if (se->size) memcpy(data, se->data, se->size);
+                data[se->size] = 0;
+                len = se->size;
+                err = ESP_OK;
+            }
+        } else if (w->root_created) {
+            err = read_file(path, &data, &len);
+        } else {
+            err = ESP_ERR_NOT_FOUND;
+        }
         if (err == ESP_ERR_NOT_FOUND && strchr(normalized, '%')) {
             char decoded[512];
             const char *dec_disk = weread_resource_path_decode(normalized, decoded, sizeof(decoded)) &&
                 strcmp(decoded, "body.html") && strcmp(decoded, "position.map")
                 ? weread_chapter_storage_path(decoded, mapped) : NULL;
-            if (dec_disk && join(root, dec_disk, path, sizeof(path)) == ESP_OK) {
+            const staged_entry_t *dse = dec_disk ? staged_find(staged, decoded) : NULL;
+            if (dse) {
+                data = wr_alloc(dse->size + 1u);
+                if (!data) err = ESP_ERR_NO_MEM;
+                else {
+                    if (dse->size) memcpy(data, dse->data, dse->size);
+                    data[dse->size] = 0;
+                    len = dse->size;
+                    err = ESP_OK;
+                    wr_copy(normalized, sizeof(normalized), decoded);
+                }
+            } else if (dec_disk && w->root_created && join(w->root, dec_disk, path, sizeof(path)) == ESP_OK) {
                 err = read_file(path, &data, &len);
                 if (err == ESP_OK) wr_copy(normalized, sizeof(normalized), decoded);
             }
@@ -565,71 +1105,120 @@ static esp_err_t assemble(const char *root, const char *id, uint32_t uid, uint32
                 free(data); data = (char *)plain; len = plain_len;
             }
             weread_secure_zero(env_vid, sizeof(env_vid));
+            if (!normalize_txt_utf8(&data, &len)) err = ESP_ERR_NO_MEM;
         }
         char background[512]="";
-        if(strcmp(format,"txt"))err=background_image(data,len,normalized,background);
-        if(err==ESP_OK&&(!strcmp(format, "txt") ? !append_source(f, data, len, &total, &map) : !append_html(f, data, len, normalized, files, &total, &map))) err = ESP_ERR_INVALID_SIZE;
+        if(err==ESP_OK&&strcmp(format,"txt"))err=background_image(data,len,normalized,background);
+        errno = 0;
+        if(err==ESP_OK&&(!strcmp(format, "txt") ? !append_source(f, data, len, &total, &map) : !append_html(f, data, len, normalized, files, &total, &map)))
+            err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_ERR_INVALID_SIZE;
         // 合成图片不增加源UTF16坐标；映射锚点仍绑定原文件末尾。/ Synthetic images add no source UTF16 units; map anchors remain at the original file end.
+        errno = 0;
         if(err==ESP_OK&&background[0]&&(!position_anchor(&map,total)||!append(f,"<img src=\"",10,&total)||
-            !append(f,background,strlen(background),&total)||!append(f,"\"/>",3,&total)))err=ESP_ERR_INVALID_SIZE;
-        if (err == ESP_OK && !append(f, "\n", 1, &total)) err = ESP_ERR_INVALID_SIZE;
+            !append(f,background,strlen(background),&total)||!append(f,"\"/>",3,&total)))
+            err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_ERR_INVALID_SIZE;
+        errno = 0;
+        if (err == ESP_OK && !append(f, "\n", 1, &total)) err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_ERR_INVALID_SIZE;
         free(data); if (err != ESP_OK) break;
     }
-    if (f) { if (fflush(f)) err = ESP_FAIL; if (fclose(f)) err = ESP_FAIL; }
+    if (f) {
+        errno = 0;
+        if (fflush(f) && err == ESP_OK) err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL;
+        errno = 0;
+        if (fclose(f) && err == ESP_OK) err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL;
+    }
     if (map.file) {
         weread_position_header_t header = {WEREAD_POSITION_MAGIC, map.count + 1, (uint32_t)total, map.units};
+        errno = 0;
         if (err == ESP_OK && (!position_anchor(&map, total) || fseek(map.file, 0, SEEK_SET) ||
-            fwrite(&header, sizeof(header), 1, map.file) != 1 || fflush(map.file))) err = ESP_FAIL;
-        if (fclose(map.file)) err = ESP_FAIL;
+            fwrite(&header, sizeof(header), 1, map.file) != 1 || fflush(map.file)))
+            err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL;
+        errno = 0;
+        if (fclose(map.file) && err == ESP_OK) err = errno == ENOSPC ? WEREAD_ERR_STORAGE : ESP_FAIL;
     }
     free(io_vbuf);
     cJSON_Delete(info); return err;
 }
 esp_err_t weread_chapter_download(const char *id, uint32_t uid) { return weread_chapter_download_ex(id, uid, false); }
-// 大型路径/响应/解包缓冲可回收，网络任务只保留小内部栈。/ Reclaim large path/response/extraction buffers while keeping a small internal network stack.
-typedef struct {
-    weread_book_t b;
-    char leaf[128],root[512],parent[512],path[600],url[1024],json[4096];
-    weread_download_info_t response;
-    extract_t x;
-    uint8_t password[256];
-    char archive_vbuf[8192];
-} chapter_download_work_t;
-static void release_chapter_work(chapter_download_work_t **p) {
-    if(*p)weread_secure_zero(*p,sizeof(**p));
-    wr_release(p);
-}
-bool weread_chapter_cached(const char *id,uint32_t uid){WR_GUARD;
+bool weread_chapter_cached(const char *id,uint32_t uid){WR_MEMORY_SCOPE;
     if(!wr_valid_id(id)||!uid)return false;
+    char vid[WEREAD_VID_MAX_LEN];
+    char storage_root[256];
+    uint32_t ver = 0;
+    bool legacy_absent = false;
+    snapshot_chapter_env(id, vid, &ver, storage_root, &legacy_absent);
+    if (!vid[0] || !storage_root[0]) return false;
+    cJSON *m = NULL;
+    if (manifest_core(id, uid, false, true, vid, ver, storage_root, legacy_absent, &m) != ESP_OK) return false;
     struct { char existing[512], cache_path[600]; } *paths __attribute__((cleanup(wr_release))) = wr_alloc(sizeof(*paths));
-    if(!paths)return false;
-    if (weread_chapter_directory(id, uid, paths->existing, sizeof(paths->existing)) == ESP_OK) {
-        struct stat st={0}; join(paths->existing, "body.html", paths->cache_path, sizeof(paths->cache_path));
-        bool body_ok = !stat(paths->cache_path, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= CHAPTER_LIMIT;
-        off_t body_size=st.st_size;
-        join(paths->existing, "position.map", paths->cache_path, sizeof(paths->cache_path));
-        if (!body_ok || stat(paths->cache_path, &st) || !S_ISREG(st.st_mode)) return false;
-        FILE *f=fopen(paths->cache_path,"rb");if(!f)return false;
-        weread_position_header_t h={0};bool ok=fread(&h,sizeof(h),1,f)==1;
-        if(fclose(f))ok=false;
-        return ok&&h.magic==WEREAD_POSITION_MAGIC&&h.bytes==(uint32_t)body_size&&h.count&&h.count<=16384&&
-            st.st_size==(off_t)(sizeof(h)+(size_t)h.count*sizeof(weread_position_point_t));
-    }
-    return false;
+    if (!paths) { cJSON_Delete(m); return false; }
+    esp_err_t path_err = format_cache_path(storage_root, id, wr_string(m, "root"), paths->existing, sizeof(paths->existing));
+    cJSON_Delete(m);
+    struct stat st = {0};
+    if (path_err != ESP_OK || stat(paths->existing, &st) || !S_ISDIR(st.st_mode)) return false;
+    join(paths->existing, "body.html", paths->cache_path, sizeof(paths->cache_path));
+    bool body_ok = !stat(paths->cache_path, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= CHAPTER_LIMIT;
+    off_t body_size = st.st_size;
+    join(paths->existing, "position.map", paths->cache_path, sizeof(paths->cache_path));
+    if (!body_ok || stat(paths->cache_path, &st) || !S_ISREG(st.st_mode)) return false;
+    FILE *f = fopen(paths->cache_path, "rb");
+    if (!f) return false;
+    weread_position_header_t h = {0};
+    bool ok = fread(&h, sizeof(h), 1, f) == 1;
+    if (fclose(f)) ok = false;
+    return ok && h.magic == WEREAD_POSITION_MAGIC && h.bytes == (uint32_t)body_size && h.count && h.count <= 16384 &&
+        st.st_size == (off_t)(sizeof(h) + (size_t)h.count * sizeof(weread_position_point_t));
 }
-esp_err_t weread_chapter_prefetch_space(uint64_t *available){WR_GUARD;
+bool weread_chapter_manifest_root_matches(const char *id, uint32_t uid, char *root_leaf, size_t cap) { WR_MEMORY_SCOPE;
+    if (root_leaf && cap) root_leaf[0] = 0;
+    if (!wr_valid_id(id) || !uid) return false;
+    char vid[WEREAD_VID_MAX_LEN];
+    char storage_root[256];
+    uint32_t ver = 0;
+    bool legacy_absent = false;
+    snapshot_chapter_env(id, vid, &ver, storage_root, &legacy_absent);
+    if (!vid[0] || !storage_root[0]) return false;
+    cJSON *m = NULL;
+    if (manifest_core(id, uid, false, false, vid, ver, storage_root, legacy_absent, &m) != ESP_OK) return false;
+    const char *root = wr_string(m, "root");
+    bool ok = root && *root && (!root_leaf || !cap || wr_copy(root_leaf, cap, root));
+    cJSON_Delete(m);
+    return ok;
+}
+esp_err_t weread_chapter_prefetch_space(uint64_t *available){
     if(available)*available=0;
+    char mount[32];
+    char storage_root[256] = "";
+    {
+        WR_GUARD;
+        const char *sr = weread_auth_get_storage_root();
+        if (sr) (void)wr_copy(storage_root, sizeof(storage_root), sr);
+    }
+    if (!storage_root[0]) return ESP_ERR_INVALID_ARG;
     uint64_t free_bytes=0;
 #if defined(ESP_PLATFORM)
-    const char *root=weread_auth_get_storage_root(),*end=strchr(root+1,'/');
-    char mount[32];size_t n=end?(size_t)(end-root):strlen(root);
+    const char *end=strchr(storage_root+1,'/');
+    size_t n=end?(size_t)(end-storage_root):strlen(storage_root);
     if(!n||n>=sizeof(mount))return ESP_ERR_INVALID_ARG;
-    memcpy(mount,root,n);mount[n]=0;
+    memcpy(mount,storage_root,n);mount[n]=0;
+    if (!strcmp(mount, "/sdcard")) {
+        read_pico_sd_info_t sd = {0};
+        if (read_pico_sd_get_info(&sd) != ESP_OK || !sd.mounted) return ESP_ERR_INVALID_STATE;
+        if (!sd.space_valid) {
+            if (sd.capacity_bytes && sd.capacity_bytes < 104u * 1024u * 1024u) {
+                if (available) *available = sd.capacity_bytes;
+                return WEREAD_ERR_STORAGE;
+            }
+            if (available) *available = sd.capacity_bytes;
+            return ESP_OK;
+        }
+    }
     uint64_t total=0;esp_err_t err=esp_vfs_fat_info(mount,&total,&free_bytes);
     if(err!=ESP_OK)return err;
 #else
+    (void)mount;
     struct statvfs info;
-    if(statvfs(weread_auth_get_storage_root(),&info))return ESP_FAIL;
+    if(statvfs(storage_root,&info))return ESP_FAIL;
     if(info.f_frsize&&info.f_bavail>UINT64_MAX/info.f_frsize)free_bytes=UINT64_MAX;
     else free_bytes=(uint64_t)info.f_bavail*info.f_frsize;
 #endif
@@ -637,6 +1226,151 @@ esp_err_t weread_chapter_prefetch_space(uint64_t *available){WR_GUARD;
     // 32MiB归档和64MiB展开同时存在，另留4MiB正文、映射及事务余量。/ Archive32MiB and expanded64MiB coexist; retain body4MiB plus map/transaction slack.
     return free_bytes>=104u*1024u*1024u?ESP_OK:WEREAD_ERR_STORAGE;
 }
+static bool valid_res_tar_host(const char *host, size_t len) {
+    char h[256];
+    if (!host || !len || len >= sizeof(h)) return false;
+    memcpy(h, host, len); h[len] = 0;
+#if !defined(ESP_PLATFORM)
+    if (!strcasecmp(h, "127.0.0.1") || !strcasecmp(h, "localhost")) return true;
+#endif
+    static const char *const exact[] = {"i.weread.qq.com", "res.weread.qq.com", "rescdn.qqmail.com"};
+    for (size_t i = 0; i < sizeof(exact) / sizeof(*exact); ++i) {
+        if (!strcasecmp(h, exact[i])) return true;
+    }
+    static const char *const suffix[] = {".qq.com", ".myqcloud.com", ".qcloud.com", ".qpic.cn", ".qlogo.cn"};
+    for (size_t i = 0; i < sizeof(suffix) / sizeof(*suffix); ++i) {
+        size_t sl = strlen(suffix[i]);
+        if (len > sl && !strcasecmp(h + len - sl, suffix[i])) return true;
+    }
+    return false;
+}
+
+static bool normalize_resource_tar_url(const char *raw, char *out, size_t cap) {
+    if (!raw || !*raw || !out || cap < 32 || strlen(raw) >= 1024) return false;
+    for (const char *p = raw; *p; ++p) {
+        if ((unsigned char)*p <= 0x20u || *p == '\\' || *p == '"') return false;
+    }
+    const char *end = strchr(raw, '#');
+    size_t len = end ? (size_t)(end - raw) : strlen(raw);
+    if (!len) return false;
+    const char *rest = NULL;
+    bool keep_http = false;
+    if (len > 8 && !strncasecmp(raw, "https://", 8)) rest = raw + 8;
+    else if (len > 7 && !strncasecmp(raw, "http://", 7)) { rest = raw + 7; keep_http = true; }
+    else if (len > 2 && raw[0] == '/' && raw[1] == '/') rest = raw + 2;
+    else return false;
+
+    const char *slash = memchr(rest, '/', (size_t)(raw + len - rest));
+    if (!slash) return false;
+    const char *auth_end = slash;
+    for (const char *p = rest; p < auth_end; ++p) if (*p == '@') return false;
+    const char *colon = memchr(rest, ':', (size_t)(auth_end - rest));
+    size_t host_len = colon ? (size_t)(colon - rest) : (size_t)(auth_end - rest);
+    if (!valid_res_tar_host(rest, host_len)) return false;
+
+    bool loopback = false;
+#if !defined(ESP_PLATFORM)
+    loopback = (host_len == 9 && !strncasecmp(rest, "127.0.0.1", 9)) ||
+               (host_len == 9 && !strncasecmp(rest, "localhost", 9));
+#endif
+    const char *scheme = (keep_http && loopback) ? "http://" : "https://";
+    size_t rlen = (size_t)(raw + len - rest);
+    if (strlen(scheme) + rlen >= cap) return false;
+    snprintf(out, cap, "%s%.*s", scheme, (int)rlen, rest);
+    return true;
+}
+
+typedef struct {
+    extract_t *x;
+    size_t expanded;
+    unsigned count;
+    bool skip;
+} tar_res_ctx_t;
+
+static bool extract_tar_res(void *ctx, const char *name, const uint8_t *bytes, size_t n, size_t offset, size_t total) {
+    tar_res_ctx_t *rc = ctx;
+    extract_t *x = rc->x;
+    if (cancelled()) return false;
+    if (!offset) {
+        rc->skip = false;
+        if (x->file) { x->error = ESP_ERR_INVALID_RESPONSE; return false; }
+        if (++rc->count > 256u || total > 8u * 1024u * 1024u || total > 16u * 1024u * 1024u - rc->expanded) {
+            x->error = ESP_ERR_INVALID_SIZE; return false;
+        }
+        rc->expanded += total;
+        const char *slash = strrchr(name, '/');
+        const char *bslash = strrchr(name, '\\');
+        const char *base = slash && bslash ? (slash > bslash ? slash + 1 : bslash + 1) : (slash ? slash + 1 : (bslash ? bslash + 1 : name));
+        if (!total || !*base || !strcmp(base, ".") || !strcmp(base, "..") || strlen(base) > 180) {
+            rc->skip = true;
+            return true;
+        }
+        char logical[256], path[1024], mapped[48];
+        if (snprintf(logical, sizeof(logical), "wrepub/%s", base) >= (int)sizeof(logical)) {
+            rc->skip = true; return true;
+        }
+        const char *disk = !valid_archive_name(logical) ? NULL : weread_chapter_storage_path(logical, mapped);
+        if (!disk || join(x->root, disk, path, sizeof(path)) != ESP_OK) {
+            rc->skip = true; return true;
+        }
+        char *dir_sep = strrchr(path, '/');
+        *dir_sep = 0;
+        if (strcmp(x->parent, path)) {
+            x->error = wr_mkdirs(path);
+            if (x->error != ESP_OK) { x->parent[0] = 0; return false; }
+            wr_copy(x->parent, sizeof(x->parent), path);
+        }
+        *dir_sep = '/';
+        struct stat st;
+        if (!stat(path, &st)) { rc->skip = true; return true; }
+        wr_copy(x->last_path, sizeof(x->last_path), path);
+        x->file = fopen(path, "wb");
+        if (!x->file) { x->error = ESP_FAIL; return false; }
+        (void)setvbuf(x->file, x->vbuf, _IOFBF, sizeof(x->vbuf));
+        wr_copy(x->name, sizeof(x->name), name);
+    }
+    if (rc->skip) return true;
+    if (!x->file || strcmp(name, x->name) || fwrite(bytes, 1, n, x->file) != n) { x->error = ESP_FAIL; return false; }
+    if (offset + n == total) {
+        bool ok = !fflush(x->file);
+        if (fclose(x->file)) ok = false;
+        x->file = NULL;
+        x->last_path[0] = 0;
+        if (!ok) { x->error = ESP_FAIL; return false; }
+    }
+    return true;
+}
+
+static void fetch_chapter_resource_tar(chapter_download_work_t *w, const char *id, uint32_t uid) {
+    char raw_url[512];
+    if (!weread_toc_chapter_tar(id, uid, raw_url, sizeof(raw_url))) return;
+    if (!normalize_resource_tar_url(raw_url, w->url, sizeof(w->url))) {
+        ESP_LOGW("weread", "chapter tar invalid url uid=%u", (unsigned)uid);
+        return;
+    }
+    if (ensure_chapter_root(w) != ESP_OK) return;
+    if (join(w->root, "chapter_res.tar", w->path, sizeof(w->path)) != ESP_OK) return;
+    FILE *tar = fopen(w->path, "w+b");
+    if (!tar) return;
+    (void)setvbuf(tar, w->archive_vbuf, _IOFBF, sizeof(w->archive_vbuf));
+    memset(&w->response, 0, sizeof(w->response));
+    esp_err_t err = weread_client_download(w->url, tar, 8u * 1024u * 1024u, s_cancel, s_cancel_ctx, &w->response);
+    if (err == ESP_OK && w->response.status == 200 && w->response.bytes > 0) {
+        memset(&w->x, 0, sizeof(w->x));
+        wr_copy(w->x.root, sizeof(w->x.root), w->root);
+        tar_res_ctx_t rc = { .x = &w->x };
+        err = book_weread_unpack_tar_file(tar, extract_tar_res, &rc);
+        if (w->x.file) { fclose(w->x.file); w->x.file = NULL; }
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    fclose(tar);
+    unlink(w->path);
+    if (err != ESP_OK && !cancelled()) {
+        ESP_LOGW("weread", "chapter tar skipped uid=%u err=%d http=%d", (unsigned)uid, (int)err, w->response.status);
+    }
+}
+
 esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload) { WR_MEMORY_SCOPE;
     if (!wr_valid_id(id) || !uid) return ESP_ERR_INVALID_ARG;
     if(weread_chapter_cached(id,uid))return ESP_OK;
@@ -644,40 +1378,47 @@ esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload)
     char existing[512];
     chapter_download_work_t *w __attribute__((cleanup(release_chapter_work)))=wr_alloc(sizeof(*w));
     if(!w)return ESP_ERR_NO_MEM;
+    wr_copy(w->id, sizeof(w->id), id);
+    w->uid = uid;
+    w->preload = preload;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         if (cancelled()) return ESP_ERR_INVALID_STATE;
         if (!weread_shelf_find(id, &w->b)) return ESP_ERR_NOT_FOUND;
         if (strcmp(w->b.format, "epub") && strcmp(w->b.format, "txt")) return ESP_ERR_NOT_SUPPORTED;
-        uint32_t v = version(id);
-        bool common = !strcmp(w->b.format, "epub") && weread_chapter_resource_directory(id, existing, sizeof(existing)) != ESP_OK;
-        snprintf(w->leaf, sizeof(w->leaf), "%s/v%u-c%u", common ? "res" : "chapters", (unsigned)v, (unsigned)uid);
-        if (wr_cache_path(id, w->leaf, w->parent, sizeof(w->parent)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
-        char *slash = strrchr(w->parent, '/'); *slash = 0;
-        esp_err_t err = wr_mkdirs(w->parent); if (err != ESP_OK) return err;
-        bool made = false;
-        for (unsigned gen = 1; gen <= 1024; ++gen) {
-            snprintf(w->leaf, sizeof(w->leaf), "%s/v%u-c%u-g%u", common ? "res" : "chapters", (unsigned)v, (unsigned)uid, gen);
-            if (wr_cache_path(id, w->leaf, w->root, sizeof(w->root)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
-            if (!mkdir(w->root, 0700)) { made = true; break; }
-            if (errno != EEXIST) return ESP_FAIL;
-        }
-        if (!made) return ESP_ERR_INVALID_SIZE;
-        join(w->root, "archive.part", w->path, sizeof(w->path));
-        FILE *archive = fopen(w->path, "w+b");
-        if (!archive) { remove_tree(w->root, 0); return ESP_FAIL; }
-        (void)setvbuf(archive, w->archive_vbuf, _IOFBF, sizeof(w->archive_vbuf));
-        snprintf(w->url, sizeof(w->url), "%s/book/chapterdownload?bookId=%s&chapters=%s%u&pf=wechat_wx-2001-android-100-weread&pfkey=pfKey&zoneId=1&bookVersion=%u&bookType=%s&release=1&stopAutoPayWhenBNE=1&preload=%u&preview=0&offline=0",
-            weread_client_get_base_url(), id, common ? "0," : "", (unsigned)uid, (unsigned)v, w->b.format, preload ? 1u : 0u);
+        w->version = version(id);
+        w->common = !strcmp(w->b.format, "epub") && weread_chapter_resource_directory(id, existing, sizeof(existing)) != ESP_OK;
+        w->root_created = false;
+        w->root[0] = 0;
+        w->parent[0] = 0;
+        w->fg_budget_ms = WR_FG_YIELD_BUDGET_MS;
+        staged_free(&w->staged);
+        snprintf(w->url, sizeof(w->url),
+            "%s/book/chapterdownload?bookId=%s&chapters=%s%u&bookType=%s&bookVersion=%u"
+            "&pf=wechat_wx-2001-android-100-weread&pfkey=pfKey&zoneId=1&quote=&release=1"
+            "&stopAutoPayWhenBNE=1&preload=0&preview=0&offline=0",
+            weread_client_get_base_url(), id, w->common ? "0," : "", (unsigned)uid, w->b.format, (unsigned)w->version);
 #if defined(ESP_PLATFORM)
         int64_t started=esp_timer_get_time();
 #endif
-        err = weread_client_download(w->url, archive, ARCHIVE_LIMIT, s_cancel, s_cancel_ctx, &w->response);
+        uint8_t *mem_archive = NULL;
+        size_t mem_len = 0;
+        FILE *archive = NULL;
+        esp_err_t err = weread_client_download_buffered(w->url, &mem_archive, &mem_len, WR_MEM_ARCHIVE_LIMIT,
+            &archive, open_spill_archive, w, ARCHIVE_LIMIT, s_cancel, s_cancel_ctx, &w->response);
 #if defined(ESP_PLATFORM)
         int64_t downloaded=esp_timer_get_time();
 #endif
         int code = 0;
         if (err == ESP_OK && w->response.bytes < 4096) {
-            rewind(archive); size_t n = fread(w->json, 1, sizeof(w->json) - 1, archive); w->json[n] = 0;
+            size_t n = 0;
+            if (mem_archive) {
+                n = mem_len < sizeof(w->json) - 1 ? mem_len : sizeof(w->json) - 1;
+                if (n) memcpy(w->json, mem_archive, n);
+            } else if (archive) {
+                rewind(archive);
+                n = fread(w->json, 1, sizeof(w->json) - 1, archive);
+            }
+            w->json[n] = 0;
             cJSON *r = wr_parse_json(w->json,strlen(w->json)+1), *c = cJSON_GetObjectItem(r, "errcode");
             if (!c) c = cJSON_GetObjectItem(r, "errCode");
             if (!c) c = cJSON_GetObjectItem(r, "ret");
@@ -685,11 +1426,14 @@ esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload)
             cJSON_Delete(r);
         }
         if (err == ESP_OK && code == -2063) err = WEREAD_ERR_VERSION;
+        else if (err == ESP_OK && (w->response.status == 429 || code == WEREAD_ERR_CODE_RATE_LIMIT_1 || code == WEREAD_ERR_CODE_RATE_LIMIT_2)) err = ESP_ERR_TIMEOUT;
         else if (err == ESP_OK && w->response.status == 402) err = WEREAD_ERR_PURCHASE;
         else if (err == ESP_OK && w->response.status == 499) err = WEREAD_ERR_SOLD_OUT;
         else if (err == ESP_OK && w->response.status != 200) err = ESP_ERR_INVALID_RESPONSE;
         ESP_LOGI("weread","chapter result=%d http=%d bytes=%u",(int)err,w->response.status,(unsigned)w->response.bytes);
-        memset(&w->x,0,sizeof(w->x)); wr_copy(w->x.root, sizeof(w->x.root), w->root);
+        if (err == ESP_OK) yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
+        memset(&w->x,0,sizeof(w->x));
+        if (w->root_created) wr_copy(w->x.root, sizeof(w->x.root), w->root);
         if (err == ESP_OK && !strcmp(w->b.format, "epub")) {
             char sec_vid[WEREAD_VID_MAX_LEN] = "", sec_tok[WEREAD_TOKEN_MAX_LEN] = "";
             {
@@ -709,11 +1453,38 @@ esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload)
                     continue;
                 }
                 memset(&w->x, 0, sizeof(w->x));
-                wr_copy(w->x.root, sizeof(w->x.root), w->root);
-                err = book_weread_unpack_zip_file(archive, w->password, n, extract, &w->x);
+                if (w->root_created) wr_copy(w->x.root, sizeof(w->x.root), w->root);
+                extract_staged_ctx_t sctx = { .w = w, .error = ESP_OK };
+                if (mem_archive && !archive) {
+                    err = book_weread_unpack_zip(mem_archive, mem_len, w->password, n, extract_staged_entry, &sctx);
+                    if ((err == ESP_ERR_NO_MEM && sctx.error == ESP_OK) || sctx.error == ESP_ERR_NO_MEM) {
+                        staged_free(&w->staged);
+                        if (w->root_created) { remove_tree(w->root, 0); w->root_created = false; w->root[0] = 0; }
+                        archive = open_spill_archive(w);
+                        if (archive && (!mem_len || fwrite(mem_archive, 1, mem_len, archive) == mem_len) && !fflush(archive)) {
+                            rewind(archive);
+                            free(mem_archive); mem_archive = NULL; mem_len = 0;
+                            memset(&w->x, 0, sizeof(w->x));
+                            wr_copy(w->x.root, sizeof(w->x.root), w->root);
+                            err = book_weread_unpack_zip_file(archive, w->password, n, extract_file_with_yield, w);
+                        } else {
+                            err = ESP_ERR_NO_MEM;
+                        }
+                    } else if (err != ESP_OK && sctx.error != ESP_OK) {
+                        err = sctx.error;
+                    }
+                } else if (archive) {
+                    err = ensure_chapter_root(w);
+                    if (err == ESP_OK) {
+                        rewind(archive);
+                        wr_copy(w->x.root, sizeof(w->x.root), w->root);
+                        err = book_weread_unpack_zip_file(archive, w->password, n, extract_file_with_yield, w);
+                    }
+                }
                 if (w->x.file) { fclose(w->x.file); w->x.file = NULL; }
                 if (err == ESP_OK) break;
-                if (err == ESP_ERR_INVALID_STATE && !cancelled() && w->x.error == ESP_OK && !w->x.completed && k + 1 < 2) {
+                if (err == ESP_ERR_INVALID_STATE && !cancelled() && w->x.error == ESP_OK && sctx.error == ESP_OK &&
+                    !w->x.completed && !w->staged.count && k + 1 < 2) {
                     if (w->x.last_path[0]) { unlink(w->x.last_path); w->x.last_path[0] = 0; }
                     continue;
                 }
@@ -722,32 +1493,83 @@ esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload)
             weread_secure_zero(sec_vid, sizeof(sec_vid));
             weread_secure_zero(sec_tok, sizeof(sec_tok));
             weread_secure_zero(w->password, sizeof(w->password));
-        } else if (err == ESP_OK) err = book_weread_unpack_tar_file(archive, extract, &w->x);
+        } else if (err == ESP_OK) {
+            extract_staged_ctx_t sctx = { .w = w, .error = ESP_OK };
+            if (mem_archive && !archive) {
+                err = book_weread_unpack_tar(mem_archive, mem_len, extract_staged_entry, &sctx);
+                if ((err == ESP_ERR_NO_MEM && sctx.error == ESP_OK) || sctx.error == ESP_ERR_NO_MEM) {
+                    staged_free(&w->staged);
+                    if (w->root_created) { remove_tree(w->root, 0); w->root_created = false; w->root[0] = 0; }
+                    archive = open_spill_archive(w);
+                    if (archive && (!mem_len || fwrite(mem_archive, 1, mem_len, archive) == mem_len) && !fflush(archive)) {
+                        rewind(archive);
+                        free(mem_archive); mem_archive = NULL; mem_len = 0;
+                        memset(&w->x, 0, sizeof(w->x));
+                        wr_copy(w->x.root, sizeof(w->x.root), w->root);
+                        err = book_weread_unpack_tar_file(archive, extract_file_with_yield, w);
+                    } else {
+                        err = ESP_ERR_NO_MEM;
+                    }
+                } else if (err != ESP_OK && sctx.error != ESP_OK) {
+                    err = sctx.error;
+                }
+            } else if (archive) {
+                err = ensure_chapter_root(w);
+                if (err == ESP_OK) {
+                    wr_copy(w->x.root, sizeof(w->x.root), w->root);
+                    err = book_weread_unpack_tar_file(archive, extract_file_with_yield, w);
+                }
+            }
+        }
         if (w->x.file) { fclose(w->x.file); w->x.file = NULL; }
-        if (fclose(archive) && err == ESP_OK) err = ESP_FAIL;
-        unlink(w->path);
+        free(mem_archive); mem_archive = NULL;
+        if (archive) {
+            if (fclose(archive) && err == ESP_OK) err = ESP_FAIL;
+            if (w->root_created && join(w->root, "archive.part", w->path, sizeof(w->path)) == ESP_OK) unlink(w->path);
+        }
         if (err != ESP_OK && w->x.error != ESP_OK) err = w->x.error;
+        if (err == ESP_OK && !strcmp(w->b.format, "epub")) {
+            fetch_chapter_resource_tar(w, id, uid);
+            if (cancelled()) err = ESP_ERR_INVALID_STATE;
+        }
 #if defined(ESP_PLATFORM)
         int64_t unpacked=esp_timer_get_time();
 #endif
-        if (err == ESP_OK) err = assemble(w->root, id, uid, v, w->b.format);
+        if (err == ESP_OK) err = assemble_work(w, id, uid, w->version, w->b.format);
 #if defined(ESP_PLATFORM)
         int64_t assembled=esp_timer_get_time();
 #endif
         bool published = false;
+        if (err == ESP_OK) yield_for_fg(w->preload, w->uid, &w->fg_budget_ms);
         if (err == ESP_OK) {
-            WR_GUARD;
-            cJSON *m = cJSON_CreateObject();
-            if (!m || !wr_set_owner(m) || !cJSON_AddStringToObject(m, "root", w->leaf) ||
-                !cJSON_AddNumberToObject(m, "bookVersion", v) || !cJSON_AddNumberToObject(m, "chapterUid", uid)) err = ESP_ERR_NO_MEM;
+            cJSON *m = NULL;
+            char res_path[512] = "", man_path[512] = "", leg_path[512] = "";
+            bool snap_legacy_absent = false;
+            {
+                WR_GUARD;
+                m = cJSON_CreateObject();
+                if (!m || !wr_set_owner(m) || !cJSON_AddStringToObject(m, "root", w->leaf) ||
+                    !cJSON_AddNumberToObject(m, "bookVersion", w->version) || !cJSON_AddNumberToObject(m, "chapterUid", uid))
+                    err = ESP_ERR_NO_MEM;
+                if (err == ESP_OK && w->common) err = wr_cache_path(id, "resources.json", res_path, sizeof(res_path));
+                if (err == ESP_OK) err = weread_chapter_manifest_path(id, uid, man_path, sizeof(man_path));
+                snap_legacy_absent = s_legacy_absent_id[0] && !strcmp(s_legacy_absent_id, id);
+                if (err == ESP_OK && !snap_legacy_absent)
+                    (void)weread_chapter_legacy_manifest_path(id, uid, leg_path, sizeof(leg_path));
+            }
             if (err == ESP_OK && cancelled()) err = ESP_ERR_INVALID_STATE;
-            if (err == ESP_OK && common) {
-                wr_cache_path(id, "resources.json", w->path, sizeof(w->path)); err = wr_write_json(w->path, m);
+            if (err == ESP_OK && w->common) {
+                err = wr_write_json(res_path, m);
                 published = err == ESP_OK;
             }
             if (err == ESP_OK) {
-                char manifest_leaf[64]; snprintf(manifest_leaf, sizeof(manifest_leaf), "chapter-%u.json", (unsigned)uid);
-                wr_cache_path(id, manifest_leaf, w->path, sizeof(w->path)); err = wr_write_json(w->path, m);
+                err = wr_write_json(man_path, m);
+                if (err == ESP_OK && leg_path[0]) {
+                    (void)unlink(leg_path);
+                    char legacy_prev[528];
+                    if (snprintf(legacy_prev, sizeof(legacy_prev), "%s.previous", leg_path) < (int)sizeof(legacy_prev))
+                        (void)unlink(legacy_prev);
+                }
             }
             cJSON_Delete(m);
         }
@@ -757,7 +1579,8 @@ esp_err_t weread_chapter_download_ex(const char *id, uint32_t uid, bool preload)
             (unsigned)((assembled-unpacked)/1000),(unsigned)((esp_timer_get_time()-assembled)/1000),(int)err,preload);
 #endif
         if (err == ESP_OK) return ESP_OK;
-        if (!published) remove_tree(w->root, 0);
+        if (!published && w->root_created) remove_tree(w->root, 0);
+        staged_free(&w->staged);
         if (err != WEREAD_ERR_VERSION || attempt) return err;
         book_weread_clear_prepared();
         err = weread_shelf_refresh_book(id); if (err == ESP_OK) err = weread_toc_sync_version(id,weread_shelf_book_version(id));

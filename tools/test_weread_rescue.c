@@ -8,7 +8,7 @@ static unsigned primary_fault;
 static unsigned switch_media_stage;
 static esp_err_t media_switch_transport(const char *url,const char *method,const char *headers,const char *body,char **out,size_t *len,int *status,void *ctx){
     esp_err_t err=transport(url,method,headers,body,out,len,status,ctx);
-    if((switch_media_stage==1&&strstr(url,"/shelf/syncbook"))||(switch_media_stage==2&&strstr(url,"/book/read"))){
+    if((switch_media_stage==1&&strstr(url,"/book/info"))||(switch_media_stage==2&&(strstr(url,"/book/read")||strstr(url,"/book/batchUploadProgress")))){
         current_card[0]=2;switch_media_stage=0;
     }
     return err;
@@ -20,7 +20,9 @@ esp_err_t wr_read_json_primary(const char *path,cJSON **out){
 }
 
 static void block_tf(bool block){
-    char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/progress.json.tmp",weread_auth_get_storage_root(),id);
+    char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/P",weread_auth_get_storage_root(),id);
+    if(block)(void)mkdir(path,0700);
+    snprintf(path,sizeof(path),"%s/cache/%s/P/progress.json.tmp",weread_auth_get_storage_root(),id);
     assert((block?mkdir(path,0700):rmdir(path))==0);
 }
 static esp_err_t rescue_move(uint32_t offset,const weread_progress_t *before,bool *noted,bool *rescued){
@@ -44,7 +46,7 @@ int main(int argc,char **argv){
     begin(argv[1]);before=pending();
     if(!strncmp(mode,"cid-",4)){
         // Clone coordinates/session/root deliberately match; the immutable physical CID is the only distinction.
-        char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/progress.json",argv[1],id);uint64_t original=file_hash(path);
+        char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/P/progress.json",argv[1],id);uint64_t original=file_hash(path);
         switch_media_stage=strstr(mode,"get")?1:2;weread_client_set_transport(media_switch_transport,NULL);
         esp_err_t err=weread_progress_outbox_report(id,90000,1700000200,&p);
         fprintf(stderr,"%s: result=%x GET=%u POST=%u dirty=%u card=%u\n",mode,(unsigned)err,reads,writes,p.dirty,current_card[0]);
@@ -81,7 +83,7 @@ int main(int argc,char **argv){
     p=pending();assert(p.chapter_offset==30&&p.base_known&&p.base_offset==10&&p.reading_time==7);
     if(!strcmp(mode,"produce"))return 0;
     if(!strncmp(mode,"restore-",8)){
-        block_tf(false);char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/progress.json",argv[1],id);uint64_t original=file_hash(path);
+        block_tf(false);char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/P/progress.json",argv[1],id);uint64_t original=file_hash(path);
         primary_error=strstr(mode,"oom")?ESP_ERR_NO_MEM:strstr(mode,"io")?ESP_FAIL:
             strstr(mode,"timeout")?ESP_ERR_TIMEOUT:ESP_ERR_INVALID_RESPONSE;
         primary_fault=strstr(mode,"once")?1:UINT32_MAX;esp_err_t failed=weread_progress_outbox_report(id,90000,1700000200,&p);
@@ -120,7 +122,7 @@ int main(int argc,char **argv){
         assert(rescue_move(50,&third,&noted,&rescued)==ESP_ERR_NO_MEM&&!noted&&!rescued);
         id="outbox_book";assert(pending().chapter_offset==30);id="second";assert(pending().chapter_offset==40);return 0;
     }else if(!strcmp(mode,"changed-primary")||!strcmp(mode,"choice")){
-        block_tf(false);char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/progress.json",argv[1],id);
+        block_tf(false);char path[1200];snprintf(path,sizeof(path),"%s/cache/%s/P/progress.json",argv[1],id);
         cJSON *json=NULL;assert(wr_read_json(path,&json)==ESP_OK);cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(json,"chapterOffset"),77);
         assert(actual_write_json(path,json)==ESP_OK);cJSON_Delete(json);
         assert(weread_progress_outbox_report(id,90000,1700000200,&p)==WEREAD_ERR_PROGRESS_CONFLICT&&!reads&&!writes&&p.sync_conflict);

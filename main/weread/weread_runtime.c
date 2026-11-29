@@ -5,7 +5,7 @@
  * English: One worker owns network start/stop; cancel shuts down only its socket and joins before media release.
  */
 #if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
-#pragma GCC optimize ("Os")
+#pragma GCC optimize ("Oz")
 #endif
 #include "weread_runtime.h"
 #include "esp_log.h"
@@ -23,8 +23,10 @@
 #include <time.h>
 #include <dirent.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 #if defined(ESP_PLATFORM)
 #include "kiiko_board_config.h"
 #include "book_cover.h"
@@ -47,10 +49,10 @@ static bool s_joinable, s_dispatch;
 static pthread_mutex_t s_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_queue_cond = PTHREAD_COND_INITIALIZER;
 #endif
-static atomic_bool s_busy, s_done, s_cancel, s_alive;
+static atomic_bool s_busy, s_done, s_cancel, s_alive, s_fg_io_busy;
 static atomic_uint_fast64_t s_deadline, s_live_pos, s_fg_input_ms;
-static atomic_bool s_live_valid, s_cloud_jump_ready;
-static atomic_uint_fast32_t s_sync_downloading_uid, s_prefetch_downloading_uid, s_adopting_prefetch_uid, s_cached_count, s_total_count;
+static atomic_bool s_live_valid, s_cloud_jump_ready, s_book_cache_bits_ready;
+static atomic_uint_fast32_t s_sync_downloading_uid, s_prefetch_downloading_uid, s_adopting_prefetch_uid, s_cached_count, s_total_count, s_offline_ahead;
 static bool s_configured;
 static atomic_bool s_owns_network;
 static unsigned s_cache_epoch;
@@ -70,9 +72,17 @@ static struct {
     size_t total;
     uint32_t *uids;
     uint8_t *bits;
+    uint8_t *blocked_bits;
+    uint8_t *flat_dir_bits;
     size_t bits_bytes;
     unsigned cached;
+    unsigned dirty_marks;
+    uint32_t book_version;
+    uint16_t next_bucket;
     bool scanned;
+    bool legacy_done;
+    bool legacy_absent;
+    bool flat_dirs_scanned;
 } s_book_cache;
 static WR_EXT_BSS struct {
     char id[64], summary[256], owner_root[256], owner_vid[WEREAD_VID_MAX_LEN], owner_device[WEREAD_DEVICE_ID_MAX_LEN];
@@ -89,7 +99,7 @@ static WR_EXT_BSS struct {
     weread_progress_state_t state;
     bool seen, changed, retry, cover_warmed, anchor, navigation_pending, storage_blocked, pending_coordinate, save_failed;
     bool durable_valid, media_valid, rescued, active, urgent, plain_text, cloud_sync_pending;
-    bool prefetch_done;
+    bool prefetch_done, prefetch_paywall;
     bool cache_forward, cache_forward_off;
 } s_reader;
 /* ---- 开书/切章阶段 / Open and cold-chapter stages ---- */
@@ -542,7 +552,7 @@ static esp_err_t remove_cache(const char *path, unsigned depth) {
         if (lstat(child, &st)) { err = ESP_FAIL; break; }
 #endif
         // 保留离线进度，清理内容后仍可向云端补报。/ Retain offline progress for later cloud reconciliation.
-        if (depth == 0 && !strncmp(entry->d_name, "progress.json", 13)) continue;
+        if (depth == 0 && (!strcmp(entry->d_name, "P") || !strncmp(entry->d_name, "progress.json", 13))) continue;
         if (S_ISDIR(st.st_mode)) {
             err = remove_cache(child, depth + 1);
             if (err == ESP_OK) (void)rmdir(child);
@@ -550,29 +560,80 @@ static esp_err_t remove_cache(const char *path, unsigned depth) {
     }
     closedir(dir); return err;
 }
+#define WR_CACHE_BITMAP_MAGIC UINT32_C(0x57524331)
+#define WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT UINT32_C(1)
+typedef struct {
+    uint32_t magic;
+    uint32_t book_version;
+    uint64_t vid_fnv64;
+    uint32_t saved_total;
+    uint32_t flags;
+    uint64_t prefix_uids_fnv64;
+    uint32_t crc32;
+} wr_cache_bitmap_header_t;
+
+static uint64_t fnv64_bytes(const void *data, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    const uint8_t *p = data;
+    for (size_t i = 0; i < len; ++i) h = (h ^ p[i]) * UINT64_C(1099511628211);
+    return h;
+}
+
+static uint32_t current_book_cache_version(const char *id) {
+    uint32_t v = 0;
+    if (!book_weread_cached_version(id, &v) || !v) v = weread_shelf_book_version(id);
+    return v;
+}
+
+static void book_cache_refresh_ahead_locked(size_t chapter) {
+    bool has_bits = s_reader.id[0] && !strcmp(s_book_cache.id, s_reader.id) && s_book_cache.bits;
+    atomic_store(&s_book_cache_bits_ready, has_bits);
+    unsigned n = 0;
+    if (has_bits) {
+        for (size_t i = chapter + 1; i < s_book_cache.total; ++i) {
+            if (!(s_book_cache.bits[i >> 3u] & (uint8_t)(1u << (i & 7u)))) break;
+            ++n;
+        }
+    }
+    atomic_store(&s_offline_ahead, n);
+}
+
 static void book_cache_clear(void) {
     WR_GUARD;
-    free(s_book_cache.uids); free(s_book_cache.bits);
+    free(s_book_cache.uids); free(s_book_cache.bits); free(s_book_cache.blocked_bits); free(s_book_cache.flat_dir_bits);
     memset(&s_book_cache, 0, sizeof(s_book_cache));
+    weread_chapter_set_legacy_flat_absent(NULL, false);
     atomic_store(&s_cached_count, 0);
     atomic_store(&s_total_count, 0);
+    atomic_store(&s_offline_ahead, 0);
+    atomic_store(&s_book_cache_bits_ready, false);
 }
 static void book_cache_init(const char *id) {
     WR_GUARD;
-    free(s_book_cache.uids); free(s_book_cache.bits);
+    free(s_book_cache.uids); free(s_book_cache.bits); free(s_book_cache.blocked_bits); free(s_book_cache.flat_dir_bits);
     memset(&s_book_cache, 0, sizeof(s_book_cache));
-    if (!id || !*id) { atomic_store(&s_cached_count, 0); atomic_store(&s_total_count, 0); return; }
+    weread_chapter_set_legacy_flat_absent(NULL, false);
+    if (!id || !*id) {
+        atomic_store(&s_cached_count, 0);
+        atomic_store(&s_total_count, 0);
+        atomic_store(&s_offline_ahead, 0);
+        atomic_store(&s_book_cache_bits_ready, false);
+        return;
+    }
     wr_copy(s_book_cache.id, sizeof(s_book_cache.id), id);
     size_t total = book_weread_count();
     s_book_cache.total = total;
+    s_book_cache.book_version = current_book_cache_version(id);
     atomic_store(&s_total_count, (uint32_t)total);
     atomic_store(&s_cached_count, 0);
     if (total) {
         s_book_cache.uids = wr_alloc(total * sizeof(uint32_t));
         s_book_cache.bits_bytes = (total + 7u) / 8u;
         s_book_cache.bits = wr_alloc(s_book_cache.bits_bytes);
+        s_book_cache.blocked_bits = wr_alloc(s_book_cache.bits_bytes);
         if (s_book_cache.uids) for (size_t i = 0; i < total; ++i) s_book_cache.uids[i] = book_weread_uid(i);
     }
+    book_cache_refresh_ahead_locked(s_reader.chapter);
 }
 static void book_cache_mark(const char *id, size_t idx, bool cached) {
     WR_GUARD;
@@ -582,11 +643,15 @@ static void book_cache_mark(const char *id, size_t idx, bool cached) {
     if (cached && !was) {
         s_book_cache.bits[idx >> 3u] |= mask;
         ++s_book_cache.cached;
+        ++s_book_cache.dirty_marks;
         atomic_store(&s_cached_count, s_book_cache.cached);
+        book_cache_refresh_ahead_locked(s_reader.chapter);
     } else if (!cached && was) {
         s_book_cache.bits[idx >> 3u] &= (uint8_t)~mask;
         if (s_book_cache.cached) --s_book_cache.cached;
+        ++s_book_cache.dirty_marks;
         atomic_store(&s_cached_count, s_book_cache.cached);
+        book_cache_refresh_ahead_locked(s_reader.chapter);
     }
 }
 static bool book_cache_bit(const char *id, size_t idx) {
@@ -594,14 +659,52 @@ static bool book_cache_bit(const char *id, size_t idx) {
     if (!id || strcmp(s_book_cache.id, id) || idx >= s_book_cache.total || !s_book_cache.bits) return false;
     return (s_book_cache.bits[idx >> 3u] & (uint8_t)(1u << (idx & 7u))) != 0;
 }
+static void book_cache_mark_blocked(const char *id, size_t idx, bool blocked) {
+    WR_GUARD;
+    if (!id || strcmp(s_book_cache.id, id) || idx >= s_book_cache.total || !s_book_cache.blocked_bits) return;
+    uint8_t mask = (uint8_t)(1u << (idx & 7u));
+    if (blocked) s_book_cache.blocked_bits[idx >> 3u] |= mask;
+    else s_book_cache.blocked_bits[idx >> 3u] &= (uint8_t)~mask;
+}
+static bool book_cache_blocked(const char *id, size_t idx) {
+    WR_GUARD;
+    if (!id || strcmp(s_book_cache.id, id) || idx >= s_book_cache.total || !s_book_cache.blocked_bits) return false;
+    return (s_book_cache.blocked_bits[idx >> 3u] & (uint8_t)(1u << (idx & 7u))) != 0;
+}
+static void book_cache_clear_blocked(const char *id) {
+    WR_GUARD;
+    if (!id || strcmp(s_book_cache.id, id) || !s_book_cache.blocked_bits || !s_book_cache.bits_bytes) return;
+    memset(s_book_cache.blocked_bits, 0, s_book_cache.bits_bytes);
+}
+static void unlink_cached_bitmap(const char *id) {
+    char path[512], prev[528];
+    const char *names[] = {"S/CACHED.BIN", "CACHED.BIN"};
+    for (size_t i = 0; i < 2; ++i) {
+        if (wr_cache_path(id, names[i], path, sizeof(path)) != ESP_OK) continue;
+        unlink(path);
+        if (snprintf(prev, sizeof(prev), "%s.previous", path) < (int)sizeof(prev)) unlink(prev);
+    }
+}
 static void book_cache_invalidate(const char *id) {
     WR_GUARD;
     if (!id || strcmp(s_book_cache.id, id)) return;
     if (s_book_cache.uids) for (size_t i = 0; i < s_book_cache.total; ++i) s_book_cache.uids[i] = book_weread_uid(i);
     if (s_book_cache.bits && s_book_cache.bits_bytes) memset(s_book_cache.bits, 0, s_book_cache.bits_bytes);
+    if (s_book_cache.blocked_bits && s_book_cache.bits_bytes) memset(s_book_cache.blocked_bits, 0, s_book_cache.bits_bytes);
+    free(s_book_cache.flat_dir_bits);
+    s_book_cache.flat_dir_bits = NULL;
+    s_book_cache.flat_dirs_scanned = false;
+    s_book_cache.book_version = current_book_cache_version(id);
     s_book_cache.cached = 0;
+    s_book_cache.dirty_marks = 0;
+    s_book_cache.next_bucket = 0;
     s_book_cache.scanned = false;
+    s_book_cache.legacy_done = false;
+    s_book_cache.legacy_absent = false;
+    weread_chapter_set_legacy_flat_absent(NULL, false);
+    unlink_cached_bitmap(id);
     atomic_store(&s_cached_count, 0);
+    book_cache_refresh_ahead_locked(s_reader.chapter);
 }
 static bool book_cache_ready(const char *id) {
     WR_GUARD;
@@ -618,6 +721,117 @@ static uint32_t book_cache_uid_for(const char *id, size_t idx, size_t *total_out
     if (s_book_cache.total > 0) return idx < s_book_cache.total && s_book_cache.uids ? s_book_cache.uids[idx] : 0;
     return book_weread_uid(idx);
 }
+static bool book_cache_try_load_bitmap(const char *id) {
+    char path[512];
+    if (!id || wr_cache_path(id, "S/CACHED.BIN", path, sizeof(path)) != ESP_OK) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        char prev[528];
+        if (snprintf(prev, sizeof(prev), "%s.previous", path) >= (int)sizeof(prev)) return false;
+        f = fopen(prev, "rb");
+        if (!f) return false;
+    }
+    struct stat st = {0};
+    size_t max_bytes = sizeof(wr_cache_bitmap_header_t) + (WEREAD_TOC_LIMIT + 7u) / 8u;
+    if (fstat(fileno(f), &st) || st.st_size < (off_t)(sizeof(wr_cache_bitmap_header_t) + 1u) || (size_t)st.st_size > max_bytes) {
+        fclose(f); return false;
+    }
+    size_t len = (size_t)st.st_size;
+    uint8_t *buf = wr_alloc(len);
+    if (!buf) { fclose(f); return false; }
+    bool read_ok = fread(buf, 1, len, f) == len;
+    if (fclose(f)) read_ok = false;
+    if (!read_ok) { free(buf); return false; }
+    wr_cache_bitmap_header_t hdr = {0};
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.magic != WR_CACHE_BITMAP_MAGIC || !hdr.saved_total || hdr.saved_total > WEREAD_TOC_LIMIT) {
+        free(buf); return false;
+    }
+    size_t saved_bits_bytes = ((size_t)hdr.saved_total + 7u) / 8u;
+    if (len != sizeof(hdr) + saved_bits_bytes) { free(buf); return false; }
+    uint32_t expected_crc = hdr.crc32;
+    wr_cache_bitmap_header_t zero_crc_hdr = hdr;
+    zero_crc_hdr.crc32 = 0;
+    memcpy(buf, &zero_crc_hdr, sizeof(zero_crc_hdr));
+    if ((uint32_t)crc32(0L, buf, (uInt)len) != expected_crc) { free(buf); return false; }
+
+    bool applied = false;
+    {
+        WR_GUARD;
+        const weread_auth_session_t *session = weread_auth_get_current_session();
+        if (session && session->vid[0] && !strcmp(s_book_cache.id, id) && s_book_cache.uids &&
+            s_book_cache.bits && hdr.saved_total <= s_book_cache.total &&
+            hdr.book_version == s_book_cache.book_version) {
+            uint64_t vid_hash = fnv64_bytes(session->vid, strlen(session->vid));
+            uint64_t prefix_hash = fnv64_bytes(s_book_cache.uids, (size_t)hdr.saved_total * sizeof(uint32_t));
+            if (hdr.vid_fnv64 == vid_hash && hdr.prefix_uids_fnv64 == prefix_hash) {
+                for (size_t i = 0; i < saved_bits_bytes && i < s_book_cache.bits_bytes; ++i) {
+                    uint8_t byte = buf[sizeof(hdr) + i];
+                    if (i + 1u == saved_bits_bytes && (hdr.saved_total & 7u)) {
+                        byte &= (uint8_t)((1u << (hdr.saved_total & 7u)) - 1u);
+                    }
+                    s_book_cache.bits[i] |= byte;
+                }
+                unsigned cnt = 0;
+                for (size_t i = 0; i < s_book_cache.total; ++i) {
+                    if (s_book_cache.bits[i >> 3u] & (uint8_t)(1u << (i & 7u))) ++cnt;
+                }
+                s_book_cache.cached = cnt;
+                s_book_cache.scanned = true;
+                s_book_cache.legacy_done = true;
+                s_book_cache.legacy_absent = (hdr.flags & WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT) != 0;
+                s_book_cache.flat_dirs_scanned = true;
+                s_book_cache.next_bucket = 256u;
+                s_book_cache.dirty_marks = hdr.saved_total < s_book_cache.total ? 1u : 0u;
+                atomic_store(&s_cached_count, cnt);
+                book_cache_refresh_ahead_locked(s_reader.chapter);
+                weread_chapter_set_legacy_flat_absent(id, s_book_cache.legacy_absent);
+                applied = true;
+            }
+        }
+    }
+    free(buf);
+    if (applied) {
+        ESP_LOGI("weread", "cache bitmap hit id=%s saved=%u/%u cached=%u",
+            id, (unsigned)hdr.saved_total, (unsigned)s_book_cache.total, (unsigned)atomic_load(&s_cached_count));
+    }
+    return applied;
+}
+static esp_err_t book_cache_save_bitmap(const char *id) {
+    char path[512];
+    uint8_t *buf = NULL;
+    size_t payload_bytes = 0, snap_total = 0;
+    {
+        WR_GUARD;
+        if (!id || strcmp(s_book_cache.id, id) || !s_book_cache.scanned || !s_book_cache.total ||
+            !s_book_cache.uids || !s_book_cache.bits || !s_book_cache.bits_bytes) return ESP_OK;
+        const weread_auth_session_t *session = weread_auth_get_current_session();
+        if (!session || !session->vid[0]) return ESP_ERR_INVALID_STATE;
+        if (wr_cache_path(id, "S/CACHED.BIN", path, sizeof(path)) != ESP_OK) return ESP_ERR_INVALID_SIZE;
+        payload_bytes = sizeof(wr_cache_bitmap_header_t) + s_book_cache.bits_bytes;
+        buf = wr_alloc(payload_bytes);
+        if (!buf) return ESP_ERR_NO_MEM;
+        snap_total = s_book_cache.total;
+        wr_cache_bitmap_header_t hdr = {0};
+        hdr.magic = WR_CACHE_BITMAP_MAGIC;
+        hdr.book_version = s_book_cache.book_version;
+        hdr.vid_fnv64 = fnv64_bytes(session->vid, strlen(session->vid));
+        hdr.saved_total = (uint32_t)snap_total;
+        hdr.flags = s_book_cache.legacy_absent ? WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT : 0u;
+        hdr.prefix_uids_fnv64 = fnv64_bytes(s_book_cache.uids, snap_total * sizeof(uint32_t));
+        memcpy(buf, &hdr, sizeof(hdr));
+        memcpy(buf + sizeof(hdr), s_book_cache.bits, s_book_cache.bits_bytes);
+        hdr.crc32 = (uint32_t)crc32(0L, buf, (uInt)payload_bytes);
+        memcpy(buf, &hdr, sizeof(hdr));
+    }
+    esp_err_t err = wr_write_bytes(path, buf, payload_bytes);
+    free(buf);
+    if (err == ESP_OK) {
+        WR_GUARD;
+        if (!strcmp(s_book_cache.id, id) && s_book_cache.total == snap_total) s_book_cache.dirty_marks = 0;
+    }
+    return err;
+}
 typedef struct {
     uint32_t uid;
     uint32_t idx;
@@ -632,15 +846,46 @@ static bool scan_fg_active(void) {
     uint64_t now = now_ms();
     return now >= fg && now - fg < 600;
 }
+static bool scan_should_yield(void) {
+    return cancelled(NULL) || atomic_load(&s_fg_io_busy) || scan_fg_active();
+}
+static void book_cache_mark_batch_flat(const char *id, const uint8_t *man_bits,
+                                       size_t first_idx, bool first_ok, size_t last_idx, bool last_ok) {
+    WR_GUARD;
+    if (!id || strcmp(s_book_cache.id, id) || !s_book_cache.bits || !s_book_cache.flat_dir_bits || !man_bits) return;
+    for (size_t i = 0; i < s_book_cache.total; ++i) {
+        uint8_t mask = (uint8_t)(1u << (i & 7u));
+        size_t byte = i >> 3u;
+        if (!((man_bits[byte] & s_book_cache.flat_dir_bits[byte]) & mask)) continue;
+        if (i == first_idx && !first_ok) continue;
+        if (i == last_idx && !last_ok) continue;
+        if (!(s_book_cache.bits[byte] & mask)) {
+            s_book_cache.bits[byte] |= mask;
+            ++s_book_cache.cached;
+            ++s_book_cache.dirty_marks;
+        }
+    }
+    atomic_store(&s_cached_count, s_book_cache.cached);
+    book_cache_refresh_ahead_locked(s_reader.chapter);
+}
 static esp_err_t scan_book_cache(const char *id) {
-    size_t total = 0;
+    if (book_cache_try_load_bitmap(id)) return ESP_OK;
+    size_t total = 0, bits_bytes = 0;
+    uint32_t book_ver = 0;
+    bool legacy_done = false, flat_dirs_scanned = false;
+    uint16_t start_bucket = 0;
     scan_uid_entry_t *entries = NULL;
     {
         WR_GUARD;
         if (!id || strcmp(s_book_cache.id, id)) return ESP_ERR_INVALID_STATE;
         if (s_book_cache.scanned || !s_book_cache.total) return ESP_OK;
-        if (!s_book_cache.uids) return ESP_ERR_INVALID_STATE;
+        if (!s_book_cache.uids || !s_book_cache.bits_bytes) return ESP_ERR_INVALID_STATE;
         total = s_book_cache.total;
+        bits_bytes = s_book_cache.bits_bytes;
+        book_ver = s_book_cache.book_version;
+        legacy_done = s_book_cache.legacy_done;
+        flat_dirs_scanned = s_book_cache.flat_dirs_scanned;
+        start_bucket = s_book_cache.next_bucket;
         entries = wr_alloc(total * sizeof(*entries));
         if (!entries) return ESP_ERR_NO_MEM;
         for (size_t i = 0; i < total; ++i) {
@@ -649,51 +894,244 @@ static esp_err_t scan_book_cache(const char *id) {
     }
     qsort(entries, total, sizeof(*entries), compare_scan_uid);
     char dir_path[512];
-    if (wr_cache_path(id, "chapters.json", dir_path, sizeof(dir_path)) != ESP_OK) {
+    if (wr_cache_path(id, ".", dir_path, sizeof(dir_path)) != ESP_OK) {
         free(entries);
         return ESP_ERR_INVALID_ARG;
     }
     char *slash = strrchr(dir_path, '/');
     if (slash) *slash = 0;
-    DIR *dir = opendir(dir_path);
-    if (!dir) {
-        free(entries);
-        if (errno == ENOENT) {
-            WR_GUARD;
-            if (!strcmp(s_book_cache.id, id)) s_book_cache.scanned = true;
-            return ESP_OK;
-        }
-        return ESP_FAIL;
-    }
+
     size_t seen = 0, verified = 0;
     bool ok = true;
-    struct dirent *e;
-    for (;;) {
-        if (cancelled(NULL) || scan_fg_active()) { ok = false; break; }
-        errno = 0;
-        e = readdir(dir);
-        if (!e) { if (errno) ok = false; break; }
-        if (!(++seen & 31u)) pause_ms(2);
-        if (strncmp(e->d_name, "chapter-", 8)) continue;
-        const char *p = e->d_name + 8;
-        if (*p < '0' || *p > '9') continue;
-        char *end = NULL;
-        unsigned long parsed = strtoul(p, &end, 10);
-        if (!parsed || parsed > UINT32_MAX || !end || strcmp(end, ".json")) continue;
-        scan_uid_entry_t key = { .uid = (uint32_t)parsed, .idx = 0 };
-        const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
-        if (!match) continue;
-        bool hit = weread_chapter_cached(id, key.uid);
-        book_cache_mark(id, match->idx, hit);
-        if (!(++verified & 3u)) pause_ms(2);
+
+    if (!flat_dirs_scanned) {
+        char chapters_dir[512];
+        if (wr_cache_path(id, "chapters", chapters_dir, sizeof(chapters_dir)) != ESP_OK) {
+            free(entries);
+            return ESP_ERR_INVALID_ARG;
+        }
+        DIR *cdir = opendir(chapters_dir);
+        if (!cdir) {
+            if (errno != ENOENT) { free(entries); return ESP_FAIL; }
+            WR_GUARD;
+            if (!strcmp(s_book_cache.id, id)) s_book_cache.flat_dirs_scanned = true;
+        } else {
+            uint8_t *dir_bits = wr_alloc(bits_bytes);
+            if (!dir_bits) { closedir(cdir); free(entries); return ESP_ERR_NO_MEM; }
+            struct dirent *e;
+            for (;;) {
+                if (scan_should_yield()) { ok = false; break; }
+                errno = 0;
+                e = readdir(cdir);
+                if (!e) { if (errno) ok = false; break; }
+                if (!(++seen & 15u)) pause_ms(4);
+                if (e->d_name[0] != 'v' && e->d_name[0] != 'V') continue;
+                char *p1 = NULL, *p2 = NULL, *p3 = NULL;
+                unsigned long ver_v = strtoul(e->d_name + 1, &p1, 10);
+                if (!p1 || p1 == e->d_name + 1 || ver_v != book_ver || p1[0] != '-' || (p1[1] != 'c' && p1[1] != 'C')) continue;
+                unsigned long uid_v = strtoul(p1 + 2, &p2, 10);
+                if (!uid_v || uid_v > UINT32_MAX || !p2 || p2 == p1 + 2 || p2[0] != '-' || (p2[1] != 'g' && p2[1] != 'G')) continue;
+                unsigned long gen_v = strtoul(p2 + 2, &p3, 10);
+                if (!gen_v || !p3 || p3 == p2 + 2 || *p3) continue;
+                scan_uid_entry_t key = { .uid = (uint32_t)uid_v, .idx = 0 };
+                const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
+                if (match) dir_bits[match->idx >> 3u] |= (uint8_t)(1u << (match->idx & 7u));
+            }
+            closedir(cdir);
+            if (!ok || scan_should_yield()) { free(dir_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+            {
+                WR_GUARD;
+                if (!strcmp(s_book_cache.id, id)) {
+                    free(s_book_cache.flat_dir_bits);
+                    s_book_cache.flat_dir_bits = dir_bits;
+                    s_book_cache.flat_dirs_scanned = true;
+                    dir_bits = NULL;
+                }
+            }
+            free(dir_bits);
+        }
     }
-    closedir(dir);
+
+    if (!legacy_done) {
+        DIR *dir = opendir(dir_path);
+        if (!dir) {
+            if (errno != ENOENT) { free(entries); return ESP_FAIL; }
+            WR_GUARD;
+            if (!strcmp(s_book_cache.id, id)) {
+                s_book_cache.legacy_done = true;
+                s_book_cache.legacy_absent = true;
+                s_book_cache.scanned = true;
+                s_book_cache.flat_dirs_scanned = true;
+                s_book_cache.next_bucket = 256u;
+                free(s_book_cache.flat_dir_bits);
+                s_book_cache.flat_dir_bits = NULL;
+            }
+            weread_chapter_set_legacy_flat_absent(id, true);
+            free(entries);
+            return ESP_OK;
+        }
+        uint8_t *flat_man_bits = wr_alloc(bits_bytes);
+        if (!flat_man_bits) { closedir(dir); free(entries); return ESP_ERR_NO_MEM; }
+        size_t legacy_seen = 0;
+        struct dirent *e;
+        for (;;) {
+            if (scan_should_yield()) { ok = false; break; }
+            errno = 0;
+            e = readdir(dir);
+            if (!e) { if (errno) ok = false; break; }
+            if (!(++seen & 15u)) pause_ms(4);
+            if (strncasecmp(e->d_name, "chapter-", 8)) continue;
+            const char *p = e->d_name + 8;
+            if (*p < '0' || *p > '9') continue;
+            char *end = NULL;
+            unsigned long parsed = strtoul(p, &end, 10);
+            if (!parsed || parsed > UINT32_MAX || !end || strcasecmp(end, ".json")) continue;
+            scan_uid_entry_t key = { .uid = (uint32_t)parsed, .idx = 0 };
+            const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
+            if (!match) continue;
+            flat_man_bits[match->idx >> 3u] |= (uint8_t)(1u << (match->idx & 7u));
+            ++legacy_seen;
+        }
+        closedir(dir);
+        if (!ok || scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+        if (!legacy_seen) {
+            {
+                WR_GUARD;
+                if (!strcmp(s_book_cache.id, id)) {
+                    s_book_cache.legacy_done = true;
+                    s_book_cache.legacy_absent = true;
+                }
+            }
+            weread_chapter_set_legacy_flat_absent(id, true);
+        } else if (legacy_seen <= 8u) {
+            for (size_t i = 0; i < total; ++i) {
+                if (!(flat_man_bits[i >> 3u] & (uint8_t)(1u << (i & 7u)))) continue;
+                if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                uint32_t uid = book_cache_uid_for(id, i, NULL);
+                bool hit = uid && weread_chapter_cached(id, uid);
+                book_cache_mark(id, i, hit);
+                ++verified;
+                pause_ms(4);
+            }
+            {
+                WR_GUARD;
+                if (!strcmp(s_book_cache.id, id)) s_book_cache.legacy_done = true;
+            }
+        } else {
+            size_t first_idx = SIZE_MAX, last_idx = SIZE_MAX;
+            {
+                WR_GUARD;
+                if (!strcmp(s_book_cache.id, id) && s_book_cache.flat_dir_bits) {
+                    for (size_t i = 0; i < total; ++i) {
+                        uint8_t mask = (uint8_t)(1u << (i & 7u));
+                        if ((flat_man_bits[i >> 3u] & s_book_cache.flat_dir_bits[i >> 3u]) & mask) {
+                            if (first_idx == SIZE_MAX) first_idx = i;
+                            last_idx = i;
+                        }
+                    }
+                }
+            }
+            if (first_idx != SIZE_MAX) {
+                if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                uint32_t uid1 = book_cache_uid_for(id, first_idx, NULL);
+                bool ok1 = uid1 && weread_chapter_cached(id, uid1);
+                ++verified;
+                pause_ms(4);
+                bool ok2 = ok1;
+                if (last_idx != first_idx) {
+                    if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                    uint32_t uid2 = book_cache_uid_for(id, last_idx, NULL);
+                    ok2 = uid2 && weread_chapter_cached(id, uid2);
+                    ++verified;
+                    pause_ms(4);
+                }
+                if (ok1 || ok2) book_cache_mark_batch_flat(id, flat_man_bits, first_idx, ok1, last_idx, ok2);
+            }
+            {
+                WR_GUARD;
+                if (!strcmp(s_book_cache.id, id)) s_book_cache.legacy_done = true;
+            }
+        }
+        free(flat_man_bits);
+    }
+
+    uint8_t active_buckets[32] = {0};
+    for (size_t i = 0; i < total; ++i) {
+        if (!entries[i].uid) continue;
+        unsigned b = (entries[i].uid >> 4) & 0xFFu;
+        active_buckets[b >> 3u] |= (uint8_t)(1u << (b & 7u));
+    }
+    for (unsigned b = start_bucket; b < 256u; ++b) {
+        if (scan_should_yield()) {
+            WR_GUARD;
+            if (!strcmp(s_book_cache.id, id)) s_book_cache.next_bucket = (uint16_t)b;
+            ok = false;
+            break;
+        }
+        if (!(active_buckets[b >> 3u] & (uint8_t)(1u << (b & 7u)))) continue;
+        char bucket_leaf[16], bucket_dir[512];
+        snprintf(bucket_leaf, sizeof(bucket_leaf), "M/%02X", b);
+        if (wr_cache_path(id, bucket_leaf, bucket_dir, sizeof(bucket_dir)) != ESP_OK) { ok = false; break; }
+        DIR *bdir = opendir(bucket_dir);
+        if (!bdir) {
+            if (errno == ENOENT) continue;
+            ok = false;
+            break;
+        }
+        struct dirent *e;
+        bool bucket_ok = true;
+        for (;;) {
+            if (scan_should_yield()) { bucket_ok = false; break; }
+            errno = 0;
+            e = readdir(bdir);
+            if (!e) { if (errno) bucket_ok = false; break; }
+            if (!(++seen & 15u)) pause_ms(4);
+            unsigned char first = (unsigned char)e->d_name[0];
+            if (!((first >= '0' && first <= '9') || (first >= 'a' && first <= 'f') || (first >= 'A' && first <= 'F')))
+                continue;
+            char *end = NULL;
+            unsigned long parsed = strtoul(e->d_name, &end, 16);
+            if (!parsed || parsed > UINT32_MAX || !end || end == e->d_name || strcasecmp(end, ".jsn")) continue;
+            scan_uid_entry_t key = { .uid = (uint32_t)parsed, .idx = 0 };
+            const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
+            if (!match || book_cache_bit(id, match->idx)) continue;
+            if (scan_should_yield()) { bucket_ok = false; break; }
+            char root_leaf[128] = "";
+            bool hit = weread_chapter_manifest_root_matches(id, key.uid, root_leaf, sizeof(root_leaf));
+            if (hit) {
+                if (!strncmp(root_leaf, "chapters/", 9) && total > 8u) {
+                    WR_GUARD;
+                    hit = !strcmp(s_book_cache.id, id) && s_book_cache.flat_dir_bits &&
+                          (s_book_cache.flat_dir_bits[match->idx >> 3u] & (uint8_t)(1u << (match->idx & 7u))) != 0;
+                } else {
+                    hit = weread_chapter_cached(id, key.uid);
+                }
+            }
+            book_cache_mark(id, match->idx, hit);
+            ++verified;
+            pause_ms(4);
+        }
+        closedir(bdir);
+        if (!bucket_ok) {
+            WR_GUARD;
+            if (!strcmp(s_book_cache.id, id)) s_book_cache.next_bucket = (uint16_t)b;
+            ok = false;
+            break;
+        }
+    }
     free(entries);
-    if (!ok || cancelled(NULL) || scan_fg_active()) return ESP_ERR_INVALID_STATE;
+    if (!ok || scan_should_yield()) return ESP_ERR_INVALID_STATE;
     {
         WR_GUARD;
-        if (!strcmp(s_book_cache.id, id)) s_book_cache.scanned = true;
+        if (!strcmp(s_book_cache.id, id)) {
+            s_book_cache.scanned = true;
+            s_book_cache.next_bucket = 256u;
+            free(s_book_cache.flat_dir_bits);
+            s_book_cache.flat_dir_bits = NULL;
+            book_cache_refresh_ahead_locked(s_reader.chapter);
+        }
     }
+    (void)book_cache_save_bitmap(id);
     ESP_LOGI("weread", "cache scan id=%s entries=%u verified=%u cached=%u/%u",
         id, (unsigned)seen, (unsigned)verified,
         (unsigned)atomic_load(&s_cached_count), (unsigned)atomic_load(&s_total_count));
@@ -729,6 +1167,11 @@ static esp_err_t prefetch_job(void) {
                 return ESP_OK;
             }
             if (scanned && book_cache_bit(s_work.id, i)) continue;
+            if (book_cache_blocked(s_work.id, i)) {
+                s_result.chapter_idx = i;
+                s_result.chapter_uid = uid;
+                return WEREAD_ERR_PURCHASE;
+            }
             if (!(++probes & 3u)) pause_ms(2);
             if (weread_chapter_cached(s_work.id, uid)) {
                 book_cache_mark(s_work.id, i, true);
@@ -738,6 +1181,10 @@ static esp_err_t prefetch_job(void) {
             target_uid = uid;
             break;
         }
+    } else if (book_cache_blocked(s_work.id, target_idx)) {
+        s_result.chapter_uid = target_uid;
+        s_result.chapter_idx = target_idx;
+        return WEREAD_ERR_PURCHASE;
     } else if (weread_chapter_cached(s_work.id, target_uid)) {
         book_cache_mark(s_work.id, target_idx, true);
         s_result.chapter_uid = target_uid;
@@ -749,7 +1196,10 @@ static esp_err_t prefetch_job(void) {
     atomic_store(&s_prefetch_downloading_uid, 0);
     s_result.chapter_uid = target_uid;
     s_result.chapter_idx = target_idx;
-    if (err == ESP_OK && !cancelled(NULL)) book_cache_mark(s_work.id, target_idx, true);
+    if (err == ESP_OK && !cancelled(NULL)) {
+        book_cache_mark(s_work.id, target_idx, true);
+        if (book_cache_scanned(s_work.id) && s_book_cache.dirty_marks >= 4u) (void)book_cache_save_bitmap(s_work.id);
+    }
     return err;
 }
 static esp_err_t cover_job_impl(const char *url,bool retry) {
@@ -882,6 +1332,8 @@ static esp_err_t job_run(void) {
             err = cover_dispatch();
             break;
         case WR_JOB_CLEAR: {
+            weread_toc_clear_tar_cache();
+            weread_chapter_set_legacy_flat_absent(NULL, false);
             char *path __attribute__((cleanup(wr_release))) = wr_alloc(512);
             if (!path) { err = ESP_ERR_NO_MEM; break; }
             if (wr_cache_path(s_work.id, ".", path, 512) != ESP_OK) err = ESP_ERR_INVALID_ARG;
@@ -889,6 +1341,7 @@ static esp_err_t job_run(void) {
             break;
         }
         case WR_JOB_LOGOUT:
+            weread_toc_clear_tar_cache(); weread_chapter_set_legacy_flat_absent(NULL, false);
             weread_progress_outbox_reset();err = weread_auth_clear_session(); weread_shelf_clear(); memset(&s_choice,0,sizeof(s_choice)); ++s_cache_epoch; stop_network(); snapshot(); break;
         case WR_JOB_NOTE: case WR_JOB_REPORT: {
             if(s_work.id[0] || weread_progress_outbox_next(s_result.id,sizeof(s_result.id),(uint64_t)time(NULL))==ESP_OK)
@@ -900,8 +1353,12 @@ static esp_err_t job_run(void) {
             s_result.chapter_idx = s_work.chapter_idx;
             stage_phase(WEREAD_STAGE_CHAPTER, 0);
             err = weread_chapter_download(s_work.id, (uint32_t)s_work.chapter);
-            if (err == ESP_OK && !cancelled(NULL) && s_work.chapter_idx != SIZE_MAX)
+            if (err == ESP_OK && !cancelled(NULL) && s_work.chapter_idx != SIZE_MAX) {
                 book_cache_mark(s_work.id, s_work.chapter_idx, true);
+                if (book_cache_scanned(s_work.id)) (void)book_cache_save_bitmap(s_work.id);
+            } else if ((err == WEREAD_ERR_PURCHASE || err == WEREAD_ERR_SOLD_OUT) && s_work.chapter_idx != SIZE_MAX) {
+                book_cache_mark_blocked(s_work.id, s_work.chapter_idx, true);
+            }
             break;
         case WR_JOB_PREFETCH:
             err = prefetch_job();
@@ -984,13 +1441,23 @@ static void *worker(void *arg) {
     }
 }
 #endif
+static bool preload_fg_yield(void *ctx, uint32_t uid) {
+    (void)ctx;
+    if (cancelled(NULL)) return false;
+    uint32_t adopted = atomic_load(&s_adopting_prefetch_uid);
+    if (adopted && adopted == uid) return false;
+    return atomic_load(&s_fg_io_busy);
+}
+void weread_reader_set_fg_io(bool busy) { atomic_store(&s_fg_io_busy, busy); }
+bool weread_reader_fg_io_active(void) { return atomic_load(&s_fg_io_busy); }
 void weread_runtime_init(void) {
     if (s_configured) return;
     wr_memory_init();
     weread_client_init(); weread_client_set_cancel(cancelled, NULL);
     weread_client_set_timeout_budget(timeout_budget,NULL);
     weread_client_set_download_progress(stage_download_progress, NULL);
-    weread_chapter_set_cancel(cancelled, NULL); weread_client_set_network(weread_runtime_connect, NULL);
+    weread_chapter_set_cancel(cancelled, NULL); weread_chapter_set_fg_yield(preload_fg_yield, NULL);
+    weread_client_set_network(weread_runtime_connect, NULL);
     s_configured = true;
 }
 bool weread_runtime_busy(void) { return atomic_load(&s_busy); }
@@ -1012,8 +1479,10 @@ static void consume_reader_result(void) {
             s_reader.retry = s_result.local.dirty && s_result.local.position_pending && !s_result.local.sync_conflict;
         }
     }
-    if (s_result.job == WR_JOB_CHAPTER && s_result.error == ESP_OK && s_result.chapter_idx != SIZE_MAX) {
-        book_cache_mark(s_reader.id, s_result.chapter_idx, true);
+    if (s_result.job == WR_JOB_CHAPTER && s_result.chapter_idx != SIZE_MAX) {
+        if (s_result.error == ESP_OK) book_cache_mark(s_reader.id, s_result.chapter_idx, true);
+        else if (s_result.error == WEREAD_ERR_PURCHASE || s_result.error == WEREAD_ERR_SOLD_OUT)
+            book_cache_mark_blocked(s_reader.id, s_result.chapter_idx, true);
     }
     if (s_result.job == WR_JOB_PREFETCH) {
         bool scan_only = !s_result.prefetch_done && s_result.chapter_idx == SIZE_MAX;
@@ -1028,17 +1497,25 @@ static void consume_reader_result(void) {
                     size_t delta = s_result.chapter_idx - s_reader.chapter - 1;
                     if (delta < 32) s_reader.prefetch_mask |= 1u << delta;
                 }
-                if (s_reader.total_chapters && s_reader.prefetch_cursor >= s_reader.total_chapters)
+                if (s_reader.total_chapters && s_reader.prefetch_cursor >= s_reader.total_chapters &&
+                    (!book_cache_ready(s_reader.id) || book_cache_scanned(s_reader.id)))
                     s_reader.prefetch_done = true;
             }
-            s_reader.prefetch_failures = 0;
-            s_reader.prefetch_retry = 0;
-            s_reader.storage_blocked = false;
+            if (!scan_only) {
+                s_reader.prefetch_failures = 0;
+                s_reader.prefetch_retry = 0;
+                s_reader.storage_blocked = false;
+                s_reader.prefetch_paywall = false;
+            }
         } else if (s_result.error == WEREAD_ERR_STORAGE) {
             s_reader.storage_blocked = true;
             s_reader.prefetch_retry = s_reader.last_tick + 15000;
             ESP_LOGW("weread", "prefetch paused: storage low cached=%u/%u",
                 (unsigned)atomic_load(&s_cached_count), (unsigned)atomic_load(&s_total_count));
+        } else if (s_result.error == WEREAD_ERR_PURCHASE || s_result.error == WEREAD_ERR_SOLD_OUT) {
+            if (s_result.chapter_idx != SIZE_MAX)
+                book_cache_mark_blocked(s_reader.id, s_result.chapter_idx, true);
+            s_reader.prefetch_paywall = true;
         } else if (s_result.error != ESP_ERR_INVALID_STATE) {
             ++s_reader.prefetch_failures;
             s_reader.prefetch_retry = s_reader.last_tick + 15000;
@@ -1172,6 +1649,8 @@ void weread_runtime_stop(void) {
     if (s_joinable) { pthread_join(s_thread, NULL); s_joinable = false; }
 #endif
     book_cache_clear();
+    weread_toc_clear_tar_cache();
+    atomic_store(&s_fg_io_busy, false);
     atomic_store(&s_cloud_jump_ready, false); atomic_store(&s_live_valid, false);
     atomic_store(&s_sync_downloading_uid, 0); atomic_store(&s_prefetch_downloading_uid, 0);
     memset(&s_cloud_jump, 0, sizeof(s_cloud_jump));
@@ -1189,7 +1668,7 @@ void weread_runtime_media_lost(void) {
     weread_progress_outbox_reset();if(!pending)memset(&s_reader,0,sizeof(s_reader));
     memset(&s_choice,0,sizeof(s_choice)); ++s_cache_epoch;
     if(pending)s_reader.owner_epoch=s_cache_epoch;
-    weread_shelf_clear();weread_auth_forget_session();
+    weread_shelf_clear();weread_auth_forget_session();weread_toc_clear_tar_cache();
 }
 unsigned weread_runtime_cache_epoch(void){return s_cache_epoch;}
 bool weread_runtime_idle(uint64_t now){
@@ -1214,7 +1693,9 @@ bool weread_reader_cached(const char *uri,size_t chapter){
            (s_work.chapter==uid||atomic_load(&s_prefetch_downloading_uid)==uid))return false;
         if(s_work.job==WR_JOB_CLOUD_SYNC&&!strcmp(s_work.id,uri+9)&&atomic_load(&s_sync_downloading_uid)==uid)return false;
     }
-    return weread_chapter_cached(uri+9,uid);
+    bool hit = weread_chapter_cached(uri+9, uid);
+    if (!hit && book_cache_bit(uri+9, chapter)) book_cache_mark(uri+9, chapter, false);
+    return hit;
 }
 bool weread_reader_chapter_cached(const char *uri,size_t chapter){
     // 目录页只查可见章：整本位图已扫描时零IO查位；否则每章一次有界存在性检查，不触发整书扫描。
@@ -1265,27 +1746,32 @@ void weread_reader_begin(const char *uri, uint64_t now) {
     atomic_store(&s_cloud_jump_ready, false);
     atomic_store(&s_live_valid, false);
     if (book_path_is_weread(uri)&&s_choice.resume_ready&&!strcmp(s_choice.id,uri+9)) {
-        WR_GUARD;
-        const weread_auth_session_t *session=weread_auth_get_current_session();
-        if(!session||!wr_copy(s_reader.owner_root,sizeof(s_reader.owner_root),weread_auth_get_storage_root())||
-            !wr_copy(s_reader.owner_vid,sizeof(s_reader.owner_vid),session->vid)||
-            !wr_copy(s_reader.owner_device,sizeof(s_reader.owner_device),session->device_id))return;
-        s_reader.owner_epoch=s_cache_epoch;(void)book_weread_cached_version(uri+9,&s_reader.owner_version);s_reader.nav_version=s_reader.owner_version;
-        wr_copy(s_reader.id,sizeof(s_reader.id),uri+9);s_reader.last_tick=s_reader.last_store=now;
-        s_reader.anchor_uid=s_choice.progress.chapter_uid;s_reader.anchor_index=s_choice.progress.chapter_index;
-        s_reader.anchor_offset=s_choice.progress.chapter_offset;s_reader.anchor_percent=s_choice.progress.progress;
-        wr_display_copy(s_reader.summary,sizeof(s_reader.summary),s_choice.progress.summary);
-        s_reader.retry=s_choice.progress.dirty&&s_choice.progress.position_pending&&!s_choice.progress.sync_conflict;
-        s_reader.state=weread_progress_state(&s_choice.progress);s_reader.durable=s_choice.progress;s_reader.durable_valid=true;
-        s_reader.media_valid=weread_progress_capture_media(s_reader.media_id);s_reader.active=true;s_reader.report_due=now+60000;
-        s_reader.plain_text=book_weread_plain_text();
-        s_reader.total_chapters=book_weread_count();
-        s_reader.prefetch_cursor=1;
-        book_cache_init(uri+9);
-        s_reader.anchor=true;s_reader.cloud_sync_pending=s_choice.pending_cloud_sync;
-        atomic_store(&s_live_pos,((uint64_t)s_choice.progress.chapter_index<<32)|s_choice.progress.chapter_offset);
-        atomic_store(&s_live_valid,true);
-        s_choice.resume_ready=false;s_choice.pending_cloud_sync=false;
+        bool try_bitmap = false;
+        {
+            WR_GUARD;
+            const weread_auth_session_t *session=weread_auth_get_current_session();
+            if(!session||!wr_copy(s_reader.owner_root,sizeof(s_reader.owner_root),weread_auth_get_storage_root())||
+                !wr_copy(s_reader.owner_vid,sizeof(s_reader.owner_vid),session->vid)||
+                !wr_copy(s_reader.owner_device,sizeof(s_reader.owner_device),session->device_id))return;
+            s_reader.owner_epoch=s_cache_epoch;(void)book_weread_cached_version(uri+9,&s_reader.owner_version);s_reader.nav_version=s_reader.owner_version;
+            wr_copy(s_reader.id,sizeof(s_reader.id),uri+9);s_reader.last_tick=s_reader.last_store=now;
+            s_reader.anchor_uid=s_choice.progress.chapter_uid;s_reader.anchor_index=s_choice.progress.chapter_index;
+            s_reader.anchor_offset=s_choice.progress.chapter_offset;s_reader.anchor_percent=s_choice.progress.progress;
+            wr_display_copy(s_reader.summary,sizeof(s_reader.summary),s_choice.progress.summary);
+            s_reader.retry=s_choice.progress.dirty&&s_choice.progress.position_pending&&!s_choice.progress.sync_conflict;
+            s_reader.state=weread_progress_state(&s_choice.progress);s_reader.durable=s_choice.progress;s_reader.durable_valid=true;
+            s_reader.media_valid=weread_progress_capture_media(s_reader.media_id);s_reader.active=true;s_reader.report_due=now+60000;
+            s_reader.plain_text=book_weread_plain_text();
+            s_reader.total_chapters=book_weread_count();
+            s_reader.prefetch_cursor=1;
+            book_cache_init(uri+9);
+            s_reader.anchor=true;s_reader.cloud_sync_pending=s_choice.pending_cloud_sync;
+            atomic_store(&s_live_pos,((uint64_t)s_choice.progress.chapter_index<<32)|s_choice.progress.chapter_offset);
+            atomic_store(&s_live_valid,true);
+            s_choice.resume_ready=false;s_choice.pending_cloud_sync=false;
+            try_bitmap = true;
+        }
+        if (try_bitmap) (void)book_cache_try_load_bitmap(uri + 9);
     }
 }
 void weread_reader_navigated_version(const char *uri,size_t chapter,uint32_t offset,unsigned percent,const char *summary,uint32_t content_version){
@@ -1415,17 +1901,8 @@ bool weread_reader_save_failed(void){return s_reader.save_failed;}
 bool weread_reader_pending_save(void){return s_reader.changed||s_reader.navigation_pending||s_reader.save_failed;}
 bool weread_reader_rescued(void){return s_reader.rescued;}
 unsigned weread_reader_offline(void){
-    if(s_reader.total_chapters>0){
-        WR_GUARD;
-        if(!strcmp(s_book_cache.id,s_reader.id)&&s_book_cache.bits){
-            unsigned n=0;
-            for(size_t i=s_reader.chapter+1;i<s_book_cache.total;++i){
-                if(!(s_book_cache.bits[i>>3u]&(uint8_t)(1u<<(i&7u))))break;
-                ++n;
-            }
-            return n;
-        }
-    }
+    if(s_reader.total_chapters>0 && atomic_load(&s_book_cache_bits_ready))
+        return (unsigned)atomic_load(&s_offline_ahead);
     unsigned n=0;while(n<32&&(s_reader.prefetch_mask&(1u<<n)))++n;return n;
 }
 void weread_reader_cached_progress(unsigned *cached, unsigned *total){
@@ -1447,6 +1924,8 @@ void weread_reader_cache_forward_set(bool on){
         s_reader.prefetch_failures=0;
         s_reader.prefetch_retry=0;
         s_reader.storage_blocked=false;
+        s_reader.prefetch_paywall=false;
+        book_cache_clear_blocked(s_reader.id);
         if(s_reader.prefetch_done){
             s_reader.prefetch_done=false;
             s_reader.prefetch_cursor=s_reader.chapter+1;
@@ -1456,9 +1935,9 @@ void weread_reader_cache_forward_set(bool on){
 bool weread_reader_cache_forward(void){return s_reader.cache_forward;}
 bool weread_reader_cache_fill_enabled(void){return !s_reader.cache_forward_off;}
 bool weread_reader_cache_forward_stalled(void){
-    // 自动预取的连续失败/空间暂停会让开关仍亮却不再派发；工具栏据此把一次点击变成“立即重试”。
-    // Automatic-prefetch failure/space pauses leave the switch lit but idle; the toolbar uses this to make one tap retry.
-    return s_reader.prefetch_failures>=3||s_reader.storage_blocked;
+    // 自动预取的连续失败/空间暂停/付费墙会让开关仍亮却不再派发；工具栏据此把一次点击变成“立即重试”。
+    // Automatic-prefetch failure/space/paywall pauses leave the switch lit but idle; the toolbar uses this to make one tap retry.
+    return s_reader.prefetch_failures>=3||s_reader.storage_blocked||s_reader.prefetch_paywall;
 }
 bool weread_reader_caching(void){return weread_runtime_busy()&&s_work.job==WR_JOB_PREFETCH&&!strcmp(s_work.id,s_reader.id);}
 bool weread_reader_poll_cloud_jump(const char *uri,size_t *chapter_out,uint32_t *offset_out){
@@ -1519,9 +1998,14 @@ void weread_reader_tick(const char *uri, size_t chapter, uint32_t offset, unsign
             s_reader.prefetched = 0; s_reader.prefetch_retry = 0;
             s_reader.prefetch_mask = s_reader.prefetch_failures = 0;
             s_reader.storage_blocked = false;
+            s_reader.prefetch_paywall = false;
             s_reader.prefetch_cursor = chapter + 1;
             s_reader.prefetch_done = false;
-            if (s_reader.total_chapters) book_cache_mark(s_reader.id, chapter, true);
+            if (s_reader.total_chapters) {
+                book_cache_mark(s_reader.id, chapter, true);
+                WR_GUARD;
+                book_cache_refresh_ahead_locked(chapter);
+            }
         }
         s_reader.chapter = chapter; s_reader.offset = offset; s_reader.percent = percent;
         s_reader.seen = true;
@@ -1539,19 +2023,21 @@ void weread_reader_tick(const char *uri, size_t chapter, uint32_t offset, unsign
             consume_reader_result();weread_runtime_result_free(&s_result);
         }
     }
-    if (weread_runtime_busy() || !active) return;
-    if((s_reader.changed&&now-s_reader.last_store>=1000)||s_reader.active_ms>=60000){
-        (void)weread_reader_save(now);return;
+    if (!active) return;
+    if (((s_reader.changed && now - s_reader.last_store >= 1000) || s_reader.active_ms >= 60000) &&
+        !atomic_load(&s_fg_io_busy) && !weread_runtime_busy()) {
+        (void)weread_reader_save(now);
+        return;
     }
+    if (weread_runtime_busy()) return;
     if(now-s_reader.last_move<300)return;
     bool bits_ready = book_cache_ready(s_reader.id);
     bool next_ready = bits_ready ? book_cache_bit(s_reader.id, chapter + 1) : ((s_reader.prefetch_mask & 1u) != 0);
     if(!next_ready&&book_weread_uid(chapter+1)&&!s_reader.storage_blocked&&
+        !book_cache_blocked(s_reader.id, chapter + 1)&&
         s_reader.prefetch_failures<3&&now>=s_reader.prefetch_retry){
         (void)weread_runtime_start(WR_JOB_PREFETCH,s_reader.id,"1");return;
     }
-    if(bits_ready&&!book_cache_scanned(s_reader.id)&&s_reader.cloud_sync_pending&&
-        weread_runtime_start(WR_JOB_PREFETCH,s_reader.id,"scan"))return;
     if(s_reader.cloud_sync_pending){
         if(weread_runtime_start(WR_JOB_CLOUD_SYNC,s_reader.id,NULL)){s_reader.cloud_sync_pending=false;return;}
     }
@@ -1569,7 +2055,8 @@ void weread_reader_tick(const char *uri, size_t chapter, uint32_t offset, unsign
         if (sys_now >= fg_ms && sys_now - fg_ms < 800) return;
     }
     if(!s_reader.cover_warmed){s_reader.cover_warmed=weread_runtime_start(WR_JOB_COVER,s_reader.id,"warm");return;}
-    if(!s_reader.prefetch_done&&!s_reader.storage_blocked&&s_reader.prefetch_failures<3&&now>=s_reader.prefetch_retry){
+    if(!s_reader.prefetch_done&&!s_reader.storage_blocked&&!s_reader.prefetch_paywall&&
+       s_reader.prefetch_failures<3&&now>=s_reader.prefetch_retry){
         // 显式关闭只抑制新的整本向后补齐；目录扫描、自动下一章预读与在飞章节都不受影响。
         // Explicit off suppresses only new whole-book forward dispatches; the cache scan, urgent next-chapter pre-read and in-flight chapters stay.
         bool forward=!s_reader.cache_forward_off;
@@ -1592,7 +2079,10 @@ void weread_reader_flush(uint64_t now, bool stop) {
     else weread_reader_pause_bg();
     if(!weread_runtime_busy()&&atomic_exchange(&s_done,false)){consume_reader_result();weread_runtime_result_free(&s_result);}
     (void)weread_reader_save(now);
-    if(stop){book_cache_clear();weread_runtime_stop();}
+    if(s_reader.id[0]&&book_cache_scanned(s_reader.id)&&s_book_cache.dirty_marks)(void)book_cache_save_bitmap(s_reader.id);
+    if(stop){
+        book_cache_clear();weread_runtime_stop();
+    }
 }
 void weread_reader_end(uint64_t now) {
     s_reader.active=false;

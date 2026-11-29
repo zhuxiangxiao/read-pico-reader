@@ -148,6 +148,8 @@ esp_err_t wr_mkdirs(const char *path) {
     if (!path || !*path) return ESP_ERR_INVALID_ARG;
     size_t len = strlen(path);
     if (len >= 768) return ESP_ERR_INVALID_SIZE;
+    struct stat fast_st;
+    if (!stat(path, &fast_st)) return S_ISDIR(fast_st.st_mode) ? ESP_OK : ESP_FAIL;
     char *buf __attribute__((cleanup(wr_release))) = wr_alloc(len + 1);
     if (!buf) return ESP_ERR_NO_MEM;
     memcpy(buf, path, len + 1);

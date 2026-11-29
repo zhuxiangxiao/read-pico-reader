@@ -14,9 +14,9 @@ subprocess.run([
     os.environ.get("CC", "/usr/bin/cc"), "-std=c11", "-pthread", "-D_DEFAULT_SOURCE",
     "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations", "-g",
     "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-    "-Imain/weread", "-Itools/weread_stubs", "tools/test_weread_client_snapshot.c",
+    "-Imain/weread", "-Imain/book", "-Itools/weread_stubs", "tools/test_weread_client_snapshot.c",
     *[f"main/weread/weread_{name}.c" for name in ("auth", "store", "client")],
-    "tools/weread_stubs/cJSON.c", "-lm", "-o", str(binary),
+    "main/book/book_weread_crypto.c", "tools/weread_stubs/cJSON.c", "-lz", "-lm", "-o", str(binary),
 ], cwd=root, check=True)
 for mode in range(10):
     with tempfile.TemporaryDirectory(prefix="weread-client-snapshot-") as cache:

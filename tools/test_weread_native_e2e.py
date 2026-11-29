@@ -15,7 +15,7 @@ from weread_mock_server import GLOBAL_STATE, ThreadedHTTPServer, WeReadMockReque
 
 
 class NativeHandler(WeReadMockRequestHandler):
-    cookie_only=False
+    slow_qr=False
     chapter_two={}
     chapter_one={}
     def _record_and_check_security(self,body):
@@ -50,35 +50,23 @@ class NativeHandler(WeReadMockRequestHandler):
             self.end_headers();self.wfile.write(chapter);return
         return super()._handle_chapter_download(query)
     def _send_json(self,status,data,extra_headers=None):
-        # A successful production report changes the simulated authoritative position.
+        # A successful E-Ink report changes the simulated authoritative position.
         # Failed/empty acknowledgements deliberately retain the old cloud position.
-        if self.path.startswith('/book/read') and status==200 and data.get('succ') in (1,True):
+        is_report = self.path.startswith('/book/read') or self.path.startswith('/book/batchUploadProgress')
+        if is_report and status==200 and data.get('succ') in (1,True):
             payload=json.loads(self.request_body)
-            assert not any(k in payload for k in ('sync','dirty','positionPending','pendingPages','lastReportMs','updateTime'))
-            bid=payload['bookId']
-            with GLOBAL_STATE.lock:
-                old=GLOBAL_STATE.progress_data.get(bid,{})
-                GLOBAL_STATE.progress_data[bid]={**old,**{k:payload[k] for k in ('chapterUid','chapterIdx','chapterOffset','progress','bookVersion') if k in payload}}
-        if self.path.startswith('/shelf/syncbook') and status==200 and 'books' in data:
-            positions=[]
-            for b in data['books']:
-                if b['bookId'] not in GLOBAL_STATE.progress_data:continue
-                position=GLOBAL_STATE.progress_data[b['bookId']]
-                if position=={}:position=dict(chapterUid=0,chapterIdx=0,chapterOffset=0,progress=0)
-                positions.append(dict(position,bookId=b['bookId']))
-            data={**data,'bookProgress':positions}
-        # 超过旧3秒窗口的正常登录仍应成功；强制上报须服从更短截止时间。
-        # Normal login outlasts the old3s window; forced reporting still obeys its shorter deadline.
-        if self.cookie_only and self.path.startswith("/web/getuid"):time.sleep(3.3)
-        # 扫码接口是长轮询，超过普通API的15秒仍须接收授权结果。
-        # QR long polls must receive confirmation beyond the ordinary15s API limit.
-        if self.cookie_only and self.path.startswith("/web/getlogininfo"):time.sleep(16.2)
-        delay=GLOBAL_STATE.endpoint_errors.get("/book/read",{}).get("delay",0)
-        if self.path.startswith("/book/read") and delay:time.sleep(delay)
-        if self.cookie_only and self.path.startswith("/weblogin") and extra_headers:
-            data={"data":{}}
-        if self.cookie_only and self.path.startswith("/web/getlogininfo") and "vid" in data:
-            data={"data":{"user_vid":data["vid"],"wr_skey":data["skey"],"code":data["code"]}}
+            entry=payload['books'][0] if isinstance(payload.get('books'), list) else payload
+            assert not any(k in entry for k in ('sync','dirty','positionPending','pendingPages','lastReportMs','updateTime'))
+            if 'chapterUid' in entry:
+                bid=entry['bookId']
+                with GLOBAL_STATE.lock:
+                    old=GLOBAL_STATE.progress_data.get(bid,{})
+                    GLOBAL_STATE.progress_data[bid]={**old,**{k:entry[k] for k in ('chapterUid','chapterIdx','chapterOffset','progress','bookVersion') if k in entry}}
+        # Normal QR ticket outlasts the old 3s window; QR long polls must receive confirmation beyond 15s.
+        if self.slow_qr and self.path.startswith("/wxticket"):time.sleep(3.3)
+        if self.slow_qr and self.path.startswith("/connect/l/qrconnect"):time.sleep(16.2)
+        delay=GLOBAL_STATE.endpoint_errors.get(self.path.split('?')[0],{}).get("delay",0)
+        if is_report and delay:time.sleep(delay)
         try:return super()._send_json(status,data,extra_headers)
         except (BrokenPipeError,ConnectionResetError):return
 
@@ -120,18 +108,22 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        for cookie_only in (False,True):
-            GLOBAL_STATE.reset();NativeHandler.cookie_only=cookie_only
+        for slow_qr in (False,True):
+            GLOBAL_STATE.reset();NativeHandler.slow_qr=slow_qr
             with tempfile.TemporaryDirectory(prefix="weread-native-e2e-") as cache:
                 port = str(server.server_address[1])
                 env = dict(os.environ, WEREAD_MOCK_PORT=port, WEREAD_API_BASE=f"http://127.0.0.1:{port}",
-                           WEREAD_WEB_BASE=f"http://127.0.0.1:{port}", ASAN_OPTIONS="abort_on_error=1:halt_on_error=1",
+                           WEREAD_WX_OPEN_BASE=f"http://127.0.0.1:{port}", WEREAD_WX_LONG_BASE=f"http://127.0.0.1:{port}",
+                           ASAN_OPTIONS="abort_on_error=1:halt_on_error=1",
                            UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
                 subprocess.run([str(binary), cache], cwd=root, env=env, check=True, timeout=90)
             history = GLOBAL_STATE.get_history()
             paths = [r["path"] for r in history]
+            for expected in ("/wxticket", "/connect/sdk/qrconnect", "/connect/l/qrconnect", "/login", "/shelf/sync", "/book/info", "/book/getProgress", "/feature", "/book/read"):
+                assert expected in paths, f"Missing E-Ink 2.1.2 endpoint {expected} in {set(paths)}"
             assert any(p.startswith("/book/chapterdownload") for p in paths)
-            assert '/book/getProgress' not in paths and '/web/book/getProgress' not in paths
+            for forbidden in ("/web/getuid", "/web/getlogininfo", "/weblogin", "/shelf/syncbook", "/web/book/getProgress", "/web/book/read"):
+                assert forbidden not in paths, f"Legacy endpoint {forbidden} leaked!"
             redirected=[r for r in history if r['path']=='/mock/cover-bytes']
             assert redirected and not any(k in redirected[0]['headers'] for k in ['cookie','authorization','accesstoken','vid'])
             assert not GLOBAL_STATE.security_violations

@@ -3,7 +3,7 @@
 
 Covers:
 - Category 1: Token Expiration During Streaming (streaming 401/-2013, buffer cleanup, download replay, encryptkey refresh, background prefetch renew)
-- Category 2: Token Expiration During Shelf Sync (full sync renewal, incremental synckey preservation, syncbook batch renewal, cover 401, shelf consistency)
+- Category 2: Token Expiration During Shelf Sync (full sync renewal, incremental synckey preservation, /book/info renewal, cover 401, shelf consistency)
 - Category 3: Token Expiration During Progress Upload (periodic report renewal, exit report renewal, web fallback renewal, refresh fail dirty mark, synckey update)
 - Category 4: Renewal Returning -2013 / Refresh Token Expired (dead refresh token detection, auth.json wipe, UI login transition, cache preservation, prefetch cancel)
 - Category 5: Renewal Without Replacement Refresh Token (missing refresh token retained, empty string retained, timestamp update, new accessToken used, atomic save)
@@ -83,8 +83,49 @@ def set_mock_state(state: dict):
 # Category 1: Token Expiration During Streaming
 # ==============================================================================
 
+def _signed_login_renew() -> dict:
+    dev, ts, rnd = "eink_boox_01", 1700000000123, 654321
+    return {
+        "vid": "12345678",
+        "refreshToken": "mock_refresh_token",
+        "deviceId": dev,
+        "installId": "mock_install_01",
+        "deviceType": 3,
+        "deviceName": "BOOX",
+        "timestamp": ts,
+        "random": rnd,
+        "signature": weread_mock_server.eink_login_signature(ts, dev, rnd),
+    }
+
+
+def _signed_book_read(progress: int) -> dict:
+    _, _, fb = api_request("GET", "/feature?synckey=0")
+    gt = json.loads(fb.decode("utf-8"))["feature"]["guest_token"]
+    vid, dev, ts, rnd = "12345678", "eink_boox_01", 1700000100, 12345
+    parts = [vid, dev, dev, "test_book_101", "0", "+08:00", "0", "0"]
+    sig = weread_mock_server.eink_sign([gt, str(rnd), str(ts), "_".join(parts)])
+    return {
+        "appId": dev,
+        "bookId": "test_book_101",
+        "bookVersion": 100,
+        "chapterUid": 1,
+        "chapterIdx": 1,
+        "chapterOffset": 0,
+        "progress": progress,
+        "readingTime": 0,
+        "risk": 0,
+        "recordCreateTimeZone": "+08:00",
+        "hours": [],
+        "deviceId": dev,
+        "installId": "mock_install_01",
+        "timestamp": ts,
+        "random": rnd,
+        "signature": sig,
+    }
+
+
 def test_stream_token_expired_triggers_renewal():
-    """Verify chapter download getting 401/-2013 triggers session renewal."""
+    """Verify chapter download getting 401/-2013 triggers signed /login session renewal."""
     reset_mock_state()
     set_mock_state({"endpoint_errors": {"/book/chapterdownload": {"status": 401, "body": {"errcode": -2013, "errmsg": "session expired"}}}})
     status, _, body = api_request("GET", "/book/chapterdownload?bookId=test_book_101&chapterUid=1&bookType=epub")
@@ -93,7 +134,7 @@ def test_stream_token_expired_triggers_renewal():
 
     # Client triggers renewal
     set_mock_state({"endpoint_errors": {}})
-    r_status, _, r_body = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
+    r_status, _, r_body = api_request("POST", "/login", _signed_login_renew())
     assert r_status == 200
     assert "accessToken" in json.loads(r_body.decode("utf-8"))
 
@@ -152,11 +193,11 @@ def test_sync_token_expired_triggers_renewal():
 
     # Renewal
     set_mock_state({"endpoint_errors": {}})
-    r_status, _, _ = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
+    r_status, _, _ = api_request("POST", "/login", _signed_login_renew())
     assert r_status == 200
 
     # Replay sync
-    replay_status, _, replay_body = api_request("GET", "/shelf/sync?synckey=0")
+    replay_status, _, replay_body = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
     assert replay_status == 200
     assert "books" in json.loads(replay_body.decode("utf-8"))
 
@@ -169,18 +210,18 @@ def test_sync_incremental_preserves_synckey_on_renewal():
 
 
 def test_sync_syncbook_batch_renews_and_replays():
-    """Verify syncbook batch encountering -2013 renews session and re-fetches batch."""
+    """Verify /book/info encountering -2013 renews session and re-fetches metadata."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/shelf/syncbook": {"status": 401, "body": {"errcode": -2013}}}})
-    status, _, _ = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"]})
+    set_mock_state({"endpoint_errors": {"/book/info": {"status": 401, "body": {"errcode": -2013}}}})
+    status, _, _ = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert status == 401
 
     # Renewal & Replay
     set_mock_state({"endpoint_errors": {}})
-    api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
-    rep_status, _, rep_body = api_request("POST", "/shelf/syncbook", {"bookIds": ["test_book_101"]})
+    api_request("POST", "/login", _signed_login_renew())
+    rep_status, _, rep_body = api_request("GET", "/book/info?bookId=test_book_101&myzy=1")
     assert rep_status == 200
-    assert len(json.loads(rep_body.decode("utf-8"))["books"]) >= 1
+    assert json.loads(rep_body.decode("utf-8"))["bookId"] == "test_book_101"
 
 
 def test_sync_cover_download_401_renews():
@@ -215,14 +256,16 @@ def test_sync_shelf_state_consistent_after_renewal():
 def test_progress_token_expired_triggers_renewal():
     """Verify periodic progress report encountering -2013 renews and replays."""
     reset_mock_state()
+    hdrs = {"vid": "12345678", "accessToken": "mock_access_token_token"}
+    payload = _signed_book_read(10)
     set_mock_state({"endpoint_errors": {"/book/read": {"status": 401, "body": {"errcode": -2013}}}})
-    status, _, _ = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 10})
+    status, _, _ = api_request("POST", "/book/read", payload, headers=hdrs)
     assert status == 401
 
     # Renew and replay
     set_mock_state({"endpoint_errors": {}})
-    api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
-    status2, _, body2 = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 10})
+    api_request("POST", "/login", _signed_login_renew())
+    status2, _, body2 = api_request("POST", "/book/read", payload, headers=hdrs)
     assert status2 == 200
     assert json.loads(body2.decode("utf-8")).get("succ") == 1
 
@@ -247,10 +290,10 @@ def test_progress_immediate_report_on_exit_renews():
 
 
 def test_progress_web_fallback_renews_session():
-    """Verify web signed fallback encountering -2013 triggers session renewal."""
+    """Verify /book/batchUploadProgress encountering -2013 triggers session renewal."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/web/book/read": {"status": 401, "body": {"errcode": -2013}}}})
-    status, _, _ = api_request("POST", "/web/book/read", {"b": "{}", "s": "sig"})
+    set_mock_state({"endpoint_errors": {"/book/batchUploadProgress": {"status": 401, "body": {"errcode": -2013}}}})
+    status, _, _ = api_request("POST", "/book/batchUploadProgress", {"books": []})
     assert status == 401
 
 
@@ -264,9 +307,9 @@ def test_progress_expired_refresh_token_marks_dirty():
 
 
 def test_progress_replay_updates_local_synckey():
-    """Verify replayed progress report updates synckey."""
+    """Verify replayed signed progress report updates synckey."""
     reset_mock_state()
-    status, _, body = api_request("POST", "/book/read", {"bookId": "test_book_101", "progress": 25})
+    status, _, body = api_request("POST", "/book/read", _signed_book_read(25), headers={"vid": "12345678", "accessToken": "mock_access_token_token"})
     assert status == 200
     synckey = json.loads(body.decode("utf-8")).get("synckey")
     assert synckey is not None and synckey > 0
@@ -277,10 +320,10 @@ def test_progress_replay_updates_local_synckey():
 # ==============================================================================
 
 def test_renewal_itself_fails_with_2013():
-    """Verify when /weblogin?deviceType=7 returns -2013, recognizes full session expiry."""
+    """Verify when /login refresh returns -2013, recognizes full session expiry."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/weblogin": {"status": 401, "body": {"errcode": -2013, "errmsg": "refresh token expired"}}}})
-    status, _, body = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
+    set_mock_state({"endpoint_errors": {"/login": {"status": 401, "body": {"errcode": -2013, "errmsg": "refresh token expired"}}}})
+    status, _, body = api_request("POST", "/login", _signed_login_renew())
     assert status == 401
     assert json.loads(body.decode("utf-8"))["errcode"] == -2013
 

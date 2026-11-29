@@ -51,7 +51,7 @@ echo "Compiling WeRead auth & security client host tests..."
 "${CC}" "${flags[@]}" \
     tools/test_weread_auth.c \
     main/weread/weread_auth.c main/weread/weread_store.c \
-    main/weread/weread_client.c \
+    main/weread/weread_client.c main/book/book_weread_crypto.c \
     tools/weread_stubs/cJSON.c \
     -lz -lm \
     -o build/weread-tests/test_weread_auth
@@ -62,18 +62,18 @@ build/weread-tests/test_weread_auth
 echo "Compiling and running production WeRead shelf/TOC tests..."
 "${CC}" "${flags[@]}" \
     -DWEREAD_TEST_FAT_ROOT -Dmkdir=weread_test_mkdir tools/test_weread_shelf.c main/weread/weread_shelf.c main/weread/weread_toc.c \
-    main/weread/weread_store.c main/weread/weread_auth.c main/weread/weread_client.c \
-    tools/weread_stubs/cJSON.c -lm -o build/weread-tests/test_weread_shelf
+    main/weread/weread_store.c main/weread/weread_auth.c main/weread/weread_client.c main/book/book_weread_crypto.c \
+    tools/weread_stubs/cJSON.c -lz -lm -o build/weread-tests/test_weread_shelf
 build/weread-tests/test_weread_shelf
 
 "${CC}" "${flags[@]}" -Dtime=resume_test_time tools/test_weread_shelf_resume.c \
-    main/weread/weread_{shelf,store,auth,client}.c tools/weread_stubs/cJSON.c \
-    -lm -o build/weread-tests/test_weread_shelf_resume
+    main/weread/weread_{shelf,store,auth,client}.c main/book/book_weread_crypto.c tools/weread_stubs/cJSON.c \
+    -lz -lm -o build/weread-tests/test_weread_shelf_resume
 build/weread-tests/test_weread_shelf_resume
 
 "${CC}" "${flags[@]}" -Dtime=toc_test_time tools/test_weread_toc_policy.c \
-    main/weread/weread_{shelf,toc,store,auth,client}.c \
-    tools/weread_stubs/cJSON.c -lm -o build/weread-tests/test_weread_toc_policy
+    main/weread/weread_{shelf,toc,store,auth,client}.c main/book/book_weread_crypto.c \
+    tools/weread_stubs/cJSON.c -lz -lm -o build/weread-tests/test_weread_toc_policy
 python3 - <<'PY'
 import subprocess,tempfile
 with tempfile.TemporaryDirectory(prefix='weread-toc-policy-') as cache:
@@ -109,6 +109,24 @@ with open('build/weread-tests/obfuscated.zip','wb') as output:
         'Images/:****::****.png':b'\x89PNG\r\n\x1a\nOBF1',
         'Images/:****2.png':b'\x89PNG\r\n\x1a\nOBF2',
     },b'test_password_123'))
+import io,tarfile
+def write_tar(path,files):
+    buf=io.BytesIO()
+    with tarfile.open(fileobj=buf,mode='w',format=tarfile.USTAR_FORMAT) as tf:
+        for name,data in files.items():
+            ti=tarfile.TarInfo(name);ti.size=len(data);tf.addfile(ti,io.BytesIO(data))
+    open(path,'wb').write(buf.getvalue())
+with open('build/weread-tests/wrepub.zip','wb') as output:
+    output.write(fixture['_make_zipcrypto_zip']({
+        'info.txt':json.dumps({'bookId':'test_book_101','files':['Text/wrepub.xhtml'],'chapters':[{'chapterUid':5,'files':['Text/wrepub.xhtml']}]}).encode(),
+        'Text/wrepub.xhtml':'<html><body><p>外链插图<img src="https://res.weread.qq.com/wrepub/ext_pic.png"/></p></body></html>'.encode(),
+    },b'test_password_123'))
+write_tar('build/weread-tests/wrepub.tar',{'sub/ext_pic.png':b'\x89PNG\r\n\x1a\nEXT1'})
+with open('build/weread-tests/missing-info.zip','wb') as output:
+    output.write(fixture['_make_zipcrypto_zip']({
+        'Text/ch1.xhtml':'<html><body><p>无info回退正文</p></body></html>'.encode(),
+    },b'test_password_123'))
+write_tar('build/weread-tests/utf16.tar',{'txt_book_202_2':b'\xff\xfe'+'UTF16\u6587\u672c\u6b63\u6587\n'.encode('utf-16-le')})
 PY
 echo "Compiling and running production WeRead streamed chapter tests..."
 "${CC}" "${flags[@]}" \
@@ -169,8 +187,8 @@ echo "Compiling and running constrained WeRead memory-pool tests..."
 "${CC}" "${flags[@]}" -DWEREAD_TEST_MEMORY \
     -Dmalloc=weread_test_malloc -Dcalloc=weread_test_calloc -Drealloc=weread_test_realloc -Dfree=weread_test_free \
     tools/test_weread_memory.c tools/weread_stubs/heap_caps_memory_mock.c main/weread/weread_store.c main/weread/weread_auth.c \
-    main/weread/weread_client.c main/weread/weread_shelf.c main/weread/weread_toc.c \
-    tools/weread_stubs/cJSON.c -lm -o build/weread-tests/test_weread_memory
+    main/weread/weread_client.c main/weread/weread_shelf.c main/weread/weread_toc.c main/book/book_weread_crypto.c \
+    tools/weread_stubs/cJSON.c -lz -lm -o build/weread-tests/test_weread_memory
 build/weread-tests/test_weread_memory
 
 echo "Compiling and running bounded cache lifecycle tests..."
@@ -204,4 +222,57 @@ python3 tools/weread_io_cache_host_test.py
 python3 tools/weread_time_cancel_host_test.py
 python3 tools/weread_reader_lifecycle_host_test.py
 python3 tools/weread_decoupling_host_test.py
+
+echo "Compiling and running WeRead cache performance & path bucketing tests..."
+mkdir -p build/weread-tests/cache-perf
+python3 - <<'PY'
+import json, runpy
+fixture = runpy.run_path('tools/fixtures/weread/generate_fixtures.py')
+make_zip = fixture['_make_zipcrypto_zip']
+pwd = b'test_password_123'
+with open('build/weread-tests/cache-perf/perf_ch_common.zip', 'wb') as f:
+    f.write(make_zip({
+        'info.txt': json.dumps({'bookId': 'perf_css', 'bookVersion': 100, 'chapters': [{'chapterUid': 10, 'files': ['Text/main.xhtml']}]}).encode(),
+        'Styles/shared.css': b'.shared { text-align: center; }',
+        'Text/main.xhtml': '<html><head><link rel="stylesheet" href="../Styles/shared.css"/></head><body><p class="shared">共享样式</p></body></html>'.encode(),
+    }, pwd))
+with open('build/weread-tests/cache-perf/perf_ch_next.zip', 'wb') as f:
+    f.write(make_zip({
+        'info.txt': json.dumps({'bookId': 'perf_css', 'bookVersion': 100, 'chapters': [{'chapterUid': 11, 'files': ['Text/main.xhtml']}]}).encode(),
+        'Styles/ch1.css': b'.priv { text-align: right; }',
+        'Text/main.xhtml': '<html><head><link rel="stylesheet" href="../Styles/ch1.css"/></head><body><p class="shared">继承共享</p><p class="priv">私有右对齐</p></body></html>'.encode(),
+    }, pwd))
+with open('build/weread-tests/cache-perf/perf_ch_third.zip', 'wb') as f:
+    f.write(make_zip({
+        'info.txt': json.dumps({'bookId': 'perf_css', 'bookVersion': 100, 'chapters': [{'chapterUid': 12, 'files': ['Text/main.xhtml']}]}).encode(),
+        'Text/main.xhtml': '<html><body><p class="shared">三章共享</p><p class="priv">不应右对齐</p></body></html>'.encode(),
+    }, pwd))
+with open('build/weread-tests/cache-perf/perf_multi.zip', 'wb') as f:
+    f.write(make_zip({
+        'info.txt': json.dumps({
+            'bookId': 'perf_yield',
+            'bookVersion': 100,
+            'chapters': [
+                {'chapterUid': 40, 'files': ['Text/main.xhtml']},
+                {'chapterUid': 41, 'files': ['Text/main.xhtml']},
+                {'chapterUid': 42, 'files': ['Text/main.xhtml']},
+            ],
+        }).encode(),
+        'Images/pic.png': b'\x89PNG\r\n\x1a\nYIELD',
+        'Text/main.xhtml': '<html><body><p>Yield chapter content</p><img src="../Images/pic.png"/></body></html>'.encode(),
+    }, pwd))
+PY
+"${CC}" "${flags[@]}" -Dstatvfs=perf_statvfs \
+    tools/test_weread_cache_perf.c \
+    main/book/book_weread_crypto.c main/book/book_source_weread.c main/book/html_text.c \
+    main/weread/weread_{runtime,chapter,position,progress,shelf,toc,store,auth,client}.c \
+    tools/weread_stubs/cJSON.c -lz -lm -o build/weread-tests/test_weread_cache_perf
+python3 - <<'PY'
+import sys, tempfile, subprocess
+sys.path.insert(0, 'tools')
+from weread_mock_server import encrypt_encrypt_key
+enc = encrypt_encrypt_key('test_password_123', '123')
+with tempfile.TemporaryDirectory(prefix='weread-cache-perf-') as cache:
+    subprocess.run(['build/weread-tests/test_weread_cache_perf', cache, 'build/weread-tests/cache-perf', enc], check=True)
+PY
 echo "All WeRead host tests passed cleanly!"

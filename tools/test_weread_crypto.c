@@ -815,89 +815,110 @@ static void test_tar_unpacking(void) {
 }
 
 /* ---------------------------------------------------------------------------
- * Test 8: Web ID Encoding
+ * Test 8: E-Ink 2.1.2 SHA-256 & Login Signature
  * --------------------------------------------------------------------------- */
-static void test_web_id_encoding(void) {
-    printf("[8/10] Testing WeRead Web ID obfuscation...\n");
+static void test_eink_sha256_and_login_sig(void) {
+    printf("[8/10] Testing E-Ink 2.1.2 SHA-256 & login signature...\n");
 
-    // Vector 1: Numeric ID "3300001297" -> "fe1327f0813ab6701g01728b"
-    char out[256];
-    assert(book_weread_encode_web_id("3300001297", out, sizeof(out)));
-    assert(strcmp(out, "fe1327f0813ab6701g01728b") == 0);
+    char hex[65];
+    assert(book_weread_sha256_hex((const uint8_t *)"abc", 3, hex));
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
 
-    // Vector 2: Numeric ID "3300239533" -> "64532b80813abc411g013acf"
-    assert(book_weread_encode_web_id("3300239533", out, sizeof(out)));
-    assert(strcmp(out, "64532b80813abc411g013acf") == 0);
+    // SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    assert(book_weread_sha256_hex((const uint8_t *)"", 0, hex));
+    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
 
-    // Vector 3: Non-numeric alphanumeric string "CB_FPU7gW7fb4Qt6d96ce"
-    assert(book_weread_encode_web_id("CB_FPU7gW7fb4Qt6d96ce", out, sizeof(out)));
-    assert(strlen(out) >= 20);
-    // Non-numeric encoding starts with "3b6" + length prefix + ...
-    assert(out[3] == '4' && out[4] == '2');
+    // Login signature: sha256("1700000000000eink334691225000123")
+    char sig1[65], sig2[65];
+    assert(book_weread_eink_login_signature(1700000000000LL, "eink334691225000", 123u, sig1));
+    assert(book_weread_sha256_hex((const uint8_t *)"1700000000000eink334691225000123", 32, sig2));
+    assert(strcmp(sig1, sig2) == 0);
 
-    // Vector 4: Timestamp encoding "1700000000" -> "24932c107a21fe80g010f72"
-    assert(book_weread_encode_web_id("1700000000", out, sizeof(out)));
-    assert(strcmp(out, "24932c107a21fe80g010f72") == 0);
+    assert(!book_weread_sha256_hex(NULL, 1, hex));
+    assert(!book_weread_eink_login_signature(0, "dev", 1u, sig1));
+    assert(!book_weread_eink_login_signature(1700000000000LL, NULL, 1u, sig1));
+    assert(!book_weread_eink_login_signature(1700000000000LL, "", 1u, sig1));
 
-    // Vector 5: Empty string "" -> "d41427e00d41d8cd98f055d" (matches Python reference)
-    assert(book_weread_encode_web_id("", out, sizeof(out)));
-    assert(strcmp(out, "d41427e00d41d8cd98f055d") == 0);
-
-    // Error handling
-    assert(!book_weread_encode_web_id(NULL, out, sizeof(out)));
-    assert(!book_weread_encode_web_id("3300001297", NULL, sizeof(out)));
-    assert(!book_weread_encode_web_id("3300001297", out, 10)); // Buffer too small
-
-    printf("  -> WeRead Web ID obfuscation passed.\n");
+    printf("  -> E-Ink 2.1.2 SHA-256 & login signature passed.\n");
 }
 
 /* ---------------------------------------------------------------------------
- * Test 9: Web App ID & Signed Read Body Generation
+ * Test 9: E-Ink 2.1.2 REMAP+rotate Sign & Signed /book/read + Batch Bodies
  * --------------------------------------------------------------------------- */
-static void test_web_app_id_and_signed_body(void) {
-    printf("[9/10] Testing Web App ID and signed read body generation...\n");
+static void test_eink_sign_and_bodies(void) {
+    printf("[9/10] Testing E-Ink 2.1.2 REMAP sign and /book/read + batch bodies...\n");
 
-    const char *ua = "WeRead/1.0.0 WRBrand/remarkable wr_eink";
-    char app_id[64];
-    assert(book_weread_generate_web_app_id(ua, app_id, sizeof(app_id)));
-    assert(strcmp(app_id, "wb287h96730816") == 0);
+    // Note: byte 0x94 ('\x94') maps to REMAP[148] == 0x00, exercising binary-safe slice handling
+    const char *bin_parts[] = {"token_abc", "42", "1700000123", "a\x94z"};
+    char sig[65], sig_repeat[65];
+    assert(book_weread_eink_sign(bin_parts, 4, sig));
+    assert(strlen(sig) == 64);
+    assert(book_weread_eink_sign(bin_parts, 4, sig_repeat));
+    assert(strcmp(sig, sig_repeat) == 0);
+    assert(!book_weread_eink_sign(NULL, 1, sig));
+    assert(!book_weread_eink_sign(bin_parts, 1, NULL));
 
-    // Generate signed read body for known test vector:
-    // book_id: "3300239533"
-    // chapter_uid: 10
-    // chapter_idx: 10
-    // chapter_offset: 42
-    // progress: 12
-    // summary: 30 'x's (trimmed to 20 'x's)
-    // timestamp: 1700000000
-    char body[1024];
-    assert(book_weread_build_web_read_body("3300239533", 10, 10, 42, 12,
-                                           "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-                                           1700000000LL, ua, body, sizeof(body)));
+    // Route 1: signed POST /book/read spanning hour boundary (1699999180 + 100s -> 1699995600 & 1699999200? wait:
+    // 1699999200 % 3600 == 0, so [1699999100..1699999280) spans two hours: 100s in 1699995600, 80s in 1699999200!)
+    book_weread_eink_report_t req = {
+        .vid = "12345678",
+        .device_id = "eink3346912250000000000000000001",
+        .install_id = "eink3100000000000000000000000001",
+        .book_id = "3300239533",
+        .book_version = 100,
+        .chapter_uid = 10,
+        .chapter_idx = 10,
+        .chapter_offset = 42,
+        .summary = "Ch1: \"T\" \\ \n ok",
+        .reading_time = 180,
+        .end_timestamp = 1699999280LL,
+        .now_timestamp = 1699999280LL,
+        .random_val = 42,
+        .outer_random = 77,
+        .guest_token = "mock_guest_token",
+        .config_token = "mock_cfg_token",
+        .time_zone = "+08:00",
+        .time_only = false,
+    };
 
-    const char *expected_json =
-        "{\"appId\":\"wb287h96730816\",\"b\":\"64532b80813abc411g013acf\","
-        "\"c\":\"d3d322001ad3d9446802347\",\"ci\":10,\"co\":42,"
-        "\"sm\":\"xxxxxxxxxxxxxxxxxxxx\",\"pr\":12,\"ct\":1700000000,"
-        "\"ps\":\"24932c107a21fe80g010f72\",\"pc\":\"24932c107a21fe80g010f72\","
-        "\"s\":\"9fefef38\"}";
-
-    assert(strcmp(body, expected_json) == 0);
-
-    // Test with JSON-escaped summary characters and UTF-8 within 20 chars
-    assert(book_weread_build_web_read_body("3300001297", 1, 0, 0, 5,
-                                           "Ch1: \"T\" \\ \n ok",
-                                           1700000000LL, ua, body, sizeof(body)));
+    char body[2048];
+    assert(book_weread_build_eink_read_body(&req, body, sizeof(body)));
+    assert(strstr(body, "\"bookId\":\"3300239533\"") != NULL);
+    assert(strstr(body, "\"appId\":\"eink3346912250000000000000000001\"") != NULL);
+    assert(strstr(body, "\"installId\":\"eink3100000000000000000000000001\"") != NULL);
+    assert(strstr(body, "\"chapterUid\":10,\"chapterIdx\":10,\"chapterOffset\":42") != NULL);
     assert(strstr(body, "\\\"T\\\"") != NULL);
     assert(strstr(body, "\\\\") != NULL);
     assert(strstr(body, "\\n") != NULL);
+    assert(strstr(body, "\"startOfHour\":1699995600,\"timeZone\":\"+08:00\",\"readingTime\":100") != NULL);
+    assert(strstr(body, "\"startOfHour\":1699999200,\"timeZone\":\"+08:00\",\"readingTime\":80") != NULL);
+    assert(strstr(body, "\"signature\":\"") != NULL);
 
-    // Error handling
-    assert(!book_weread_build_web_read_body(NULL, 1, 0, 0, 5, "s", 1700000000LL, ua, body, sizeof(body)));
-    assert(!book_weread_build_web_read_body("3300001297", 1, 0, 0, 5, "s", 1700000000LL, NULL, body, sizeof(body)));
-    assert(!book_weread_build_web_read_body("3300001297", 1, 0, 0, 5, "s", 1700000000LL, ua, body, 50));
+    // Route 2: position_batch (isResendReadingInfo: 1, retains position)
+    assert(book_weread_build_eink_batch_body(&req, body, sizeof(body)));
+    assert(strstr(body, "\"books\":[{") != NULL);
+    assert(strstr(body, "\"isResendReadingInfo\":1") != NULL);
+    assert(strstr(body, "\"chapterUid\":10") != NULL);
+    assert(strstr(body, "\"timestamp\":1699999280000") != NULL);
 
-    printf("  -> Web App ID and signed read body generation passed.\n");
+    // Route 3: time_only batch (no chapter coords, appId=="" and installId=="")
+    req.time_only = true;
+    assert(book_weread_build_eink_batch_body(&req, body, sizeof(body)));
+    assert(strstr(body, "\"appId\":\"\"") != NULL);
+    assert(strstr(body, "\"installId\":\"\"") != NULL);
+    assert(strstr(body, "\"isResendReadingInfo\":1") != NULL);
+    assert(strstr(body, "\"chapterUid\"") == NULL);
+    assert(strstr(body, "\"chapterIdx\"") == NULL);
+    assert(strstr(body, "\"chapterOffset\"") == NULL);
+
+    // Error handling: small buffer & missing fields
+    assert(!book_weread_eink_sign(bin_parts, 17, sig));
+    assert(!book_weread_build_eink_read_body(&req, body, 64));
+    assert(!book_weread_build_eink_batch_body(&req, body, 64));
+    req.vid = NULL;
+    assert(!book_weread_build_eink_read_body(&req, body, sizeof(body)));
+
+    printf("  -> E-Ink 2.1.2 REMAP sign and /book/read + batch bodies passed.\n");
 }
 
 /* ---------------------------------------------------------------------------
@@ -956,8 +977,8 @@ int main(void) {
     test_qdatastream_envelope();
     test_zipcrypto_unpacking();
     test_tar_unpacking();
-    test_web_id_encoding();
-    test_web_app_id_and_signed_body();
+    test_eink_sha256_and_login_sig();
+    test_eink_sign_and_bodies();
     test_uri_helpers();
 
     printf("========================================================\n");

@@ -6,6 +6,29 @@
  */
 #include "weread/weread_store.h"
 static uint32_t s_wr_content_version;
+#if defined(ESP_PLATFORM)
+static unsigned s_wr_fg_io_depth;
+static bool wr_fg_io_enter(void){
+    if(!s_wr_fg_io_depth++)weread_reader_set_fg_io(true);
+    return true;
+}
+static void wr_fg_io_release(bool *active){
+    if(*active&&s_wr_fg_io_depth&&!--s_wr_fg_io_depth)weread_reader_set_fg_io(false);
+    *active=false;
+}
+static void wr_fg_io_reset(void){
+    s_wr_fg_io_depth=0;
+    weread_reader_set_fg_io(false);
+}
+#endif
+static bool reader_build_blocks_guarded(const char *text,size_t len,const blk_t *blocks,size_t count,EpdRect body,int px){
+    bool wr=book_path_is_weread(s_path);
+    if(wr)weread_reader_input(false);
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release)))=wr?wr_fg_io_enter():false;
+#endif
+    return book_layout_build_blocks(text,len,blocks,count,body,px);
+}
 static bool wr_reader_text_page(void){
     return s_view==READING&&s_text&&!s_clear_confirm&&s_reader_panel==READER_PANEL_NONE&&
         s_page<book_layout_page_count()&&!book_layout_page_image_count(s_page);
@@ -111,7 +134,12 @@ static bool toc_chapter_cached(size_t chapter,void *user){
     return book_path_is_weread(path)&&weread_reader_chapter_cached(path,chapter);
 }
 static void toc_cached_markers_prepare(int page){
-    book_toc_set_cached_probe(book_path_is_weread(s_path)?toc_chapter_cached:NULL,s_path);
+    bool wr=book_path_is_weread(s_path);
+    if(wr)weread_reader_input(false);
+#if defined(ESP_PLATFORM)
+    bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release)))=wr?wr_fg_io_enter():false;
+#endif
+    book_toc_set_cached_probe(wr?toc_chapter_cached:NULL,s_path);
     book_toc_prepare_page(book_navigation_count(),current_toc_position(),page);
 }
 

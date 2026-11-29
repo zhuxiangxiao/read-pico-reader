@@ -2,12 +2,12 @@
 """Tier 1 Feature Coverage: Authentication, Credentials & Security (R2)
 
 Covers:
-- Feature 7: GET /web/getuid & QR URL Construction (UID retrieval, QR URL formatting, escaping, history, error injection)
-- Feature 8: POST /web/getlogininfo Polling & State Machine (WAITING_CONFIRM, NEED_OTP, LOGIN_TIMEOUT, LOGIN_CANCELLED, CONFIRMED)
-- Feature 9: POST /weblogin Initial Device Login (deviceType=4, token retrieval, Set-Cookie parsing, session construction, 400 error)
-- Feature 10: POST /weblogin Session Renewal & Replay (deviceType=7, renewed tokens, single replay, loop guard, code -2012)
+- Feature 7: GET /wxticket + /connect/sdk/qrconnect & QR URL Construction (UUID retrieval, open.weixin.qq.com URL, escaping, history, error injection)
+- Feature 8: GET /connect/l/qrconnect Polling & State Machine (408 WAITING_SCAN, 404 WAITING_CONFIRM, 402 TIMEOUT, 403 CANCELLED, 405 CONFIRMED)
+- Feature 9: POST /login Initial Device Login (deviceType=3 BOOX, signed request, token retrieval, session construction, 400 error)
+- Feature 10: POST /login Session Renewal & Replay (refreshToken renewal, single replay, loop guard, code -2012)
 - Feature 11: Token Persistence & Logout Wipe (auth.json storage, atomic rename, recovery on boot, logout deletion, memory zeroing)
-- Feature 12: Outbound Sensitive Header Stripping (Cookie, Authorization, accessToken, vid stripping on untrusted domains, trusted pass)
+- Feature 12: Outbound Sensitive Header Stripping (Cookie, Authorization, accessToken, vid stripping on untrusted/unauth paths & Cookie rejection on trusted E-Ink endpoints)
 """
 
 from __future__ import annotations
@@ -81,131 +81,152 @@ def set_mock_state(state: dict):
 
 
 # ==============================================================================
-# Feature 7: GET /web/getuid & QR URL Construction
+# Feature 7: GET /wxticket + /connect/sdk/qrconnect & QR URL Construction
 # ==============================================================================
 
 def test_f7_getuid_success_response():
-    """Verify GET /web/getuid returns 200 and valid session UID."""
+    """Verify 2-step QR start (/wxticket -> /connect/sdk/qrconnect) returns 200 and valid UUID."""
     reset_mock_state()
-    status, headers, body = api_request("GET", "/web/getuid")
-    assert status == 200, f"Expected 200, got {status}"
-    data = json.loads(body.decode("utf-8"))
-    assert "data" in data and "uid" in data["data"]
-    assert len(data["data"]["uid"]) > 0
+    s1, _, b1 = api_request("GET", "/wxticket?nonceStr=weread")
+    assert s1 == 200, f"Expected 200 on /wxticket, got {s1}"
+    t = json.loads(b1.decode("utf-8"))
+    assert t.get("signature")
+    s2, _, b2 = api_request(
+        "GET",
+        f"/connect/sdk/qrconnect?appid=wxab9b71ad2b90ff34&noncestr=weread&timestamp=1700000000&scope=snsapi_userinfo&signature={urllib.parse.quote(t['signature'])}",
+    )
+    assert s2 == 200, f"Expected 200 on /connect/sdk/qrconnect, got {s2}"
+    data = json.loads(b2.decode("utf-8"))
+    assert data.get("errcode") == 0 and len(data.get("uuid", "")) > 0
 
 
 def test_f7_qr_url_format():
-    """Verify QR code URL follows https://weread.qq.com/web/confirm?pf=2&uid=<uid> format."""
+    """Verify QR code URL follows https://open.weixin.qq.com/connect/confirm?uuid=<uuid> format."""
     uid = "test_qr_uid_12345"
-    qr_url = f"https://weread.qq.com/web/confirm?pf=2&uid={urllib.parse.quote(uid)}"
+    qr_url = f"https://open.weixin.qq.com/connect/confirm?uuid={urllib.parse.quote(uid)}"
     parsed = urllib.parse.urlparse(qr_url)
     assert parsed.scheme == "https"
-    assert parsed.netloc == "weread.qq.com"
-    assert parsed.path == "/web/confirm"
+    assert parsed.netloc == "open.weixin.qq.com"
+    assert parsed.path == "/connect/confirm"
     qs = urllib.parse.parse_qs(parsed.query)
-    assert qs["pf"] == ["2"]
-    assert qs["uid"] == [uid]
+    assert qs["uuid"] == [uid]
 
 
 def test_f7_qr_url_escaping():
-    """Verify special characters in UID are properly URL escaped."""
+    """Verify special characters in UUID are properly URL escaped."""
     uid = "uid+with/special=chars&more"
     encoded = urllib.parse.quote(uid, safe="")
-    qr_url = f"https://weread.qq.com/web/confirm?pf=2&uid={encoded}"
-    assert "&more" not in qr_url.split("uid=")[1]  # '&' was escaped
+    qr_url = f"https://open.weixin.qq.com/connect/confirm?uuid={encoded}"
+    assert "&more" not in qr_url.split("uuid=")[1]  # '&' was escaped
     parsed = urllib.parse.urlparse(qr_url)
     qs = urllib.parse.parse_qs(parsed.query)
-    assert qs["uid"] == [uid]
+    assert qs["uuid"] == [uid]
 
 
 def test_f7_getuid_recorded_in_history():
-    """Verify request to /web/getuid is recorded in mock server history."""
+    """Verify requests to /wxticket and /connect/sdk/qrconnect are recorded in history."""
     reset_mock_state()
-    api_request("GET", "/web/getuid")
+    _, _, b1 = api_request("GET", "/wxticket?nonceStr=weread")
+    sig = json.loads(b1.decode("utf-8"))["signature"]
+    api_request("GET", f"/connect/sdk/qrconnect?appid=wxab9b71ad2b90ff34&noncestr=weread&timestamp=1700000000&scope=snsapi_userinfo&signature={sig}")
     status, _, body = api_request("GET", "/mock/control/history")
     assert status == 200
     hist = json.loads(body.decode("utf-8"))
     paths = [item["path"] for item in hist["history"]]
-    assert "/web/getuid" in paths
+    assert "/wxticket" in paths
+    assert "/connect/sdk/qrconnect" in paths
 
 
 def test_f7_getuid_server_error_handling():
-    """Verify client handles server error injection on /web/getuid."""
+    """Verify client handles server error injection on /wxticket."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/web/getuid": {"status": 500, "body": {"errcode": -500, "errmsg": "UID generator failure"}}}})
-    status, _, body = api_request("GET", "/web/getuid")
+    set_mock_state({"endpoint_errors": {"/wxticket": {"status": 500, "body": {"errcode": -500, "errmsg": "Ticket failure"}}}})
+    status, _, body = api_request("GET", "/wxticket?nonceStr=weread")
     assert status == 500
     data = json.loads(body.decode("utf-8"))
     assert data["errcode"] == -500
 
 
 # ==============================================================================
-# Feature 8: POST /web/getlogininfo Polling & State Machine
+# Feature 8: GET /connect/l/qrconnect Polling & State Machine
 # ==============================================================================
 
 def test_f8_polling_waiting_confirm():
-    """Verify WAITING_CONFIRM returns succeed: false without logicCode."""
+    """Verify WAITING_SCAN returns 408 and WAITING_CONFIRM returns 404."""
     reset_mock_state()
+    set_mock_state({"qr_status": "WAITING_SCAN"})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
+    assert status == 200 and json.loads(body.decode("utf-8"))["wx_errcode"] == 408
+
     set_mock_state({"qr_status": "WAITING_CONFIRM"})
-    status, _, body = api_request("POST", "/web/getlogininfo")
-    assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    assert data.get("data", {}).get("succeed") is False
-    assert "logicCode" not in data.get("data", {})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
+    assert status == 200 and json.loads(body.decode("utf-8"))["wx_errcode"] == 404
 
 
 def test_f8_polling_need_otp():
-    """Verify NEED_OTP returns logicCode: NEED_OTP."""
+    """Verify waiting_confirm 404 status does not break scan-waiting state."""
     reset_mock_state()
-    set_mock_state({"qr_status": "NEED_OTP"})
-    status, _, body = api_request("POST", "/web/getlogininfo")
+    set_mock_state({"qr_status": "WAITING_CONFIRM"})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
     assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    assert data["data"]["logicCode"] == "NEED_OTP"
+    assert json.loads(body.decode("utf-8"))["wx_errcode"] == 404
 
 
 def test_f8_polling_login_timeout():
-    """Verify LOGIN_TIMEOUT returns logicCode: LOGIN_TIMEOUT."""
+    """Verify TIMEOUT returns wx_errcode 402."""
     reset_mock_state()
-    set_mock_state({"qr_status": "LOGIN_TIMEOUT"})
-    status, _, body = api_request("POST", "/web/getlogininfo")
+    set_mock_state({"qr_status": "TIMEOUT"})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
     assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    assert data["data"]["logicCode"] == "LOGIN_TIMEOUT"
+    assert json.loads(body.decode("utf-8"))["wx_errcode"] == 402
 
 
 def test_f8_polling_login_cancelled():
-    """Verify LOGIN_CANCELLED returns logicCode: LOGIN_CANCELLED."""
+    """Verify CANCELLED returns wx_errcode 403."""
     reset_mock_state()
-    set_mock_state({"qr_status": "LOGIN_CANCELLED"})
-    status, _, body = api_request("POST", "/web/getlogininfo")
+    set_mock_state({"qr_status": "CANCELLED"})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
     assert status == 200
-    data = json.loads(body.decode("utf-8"))
-    assert data["data"]["logicCode"] == "LOGIN_CANCELLED"
+    assert json.loads(body.decode("utf-8"))["wx_errcode"] == 403
 
 
 def test_f8_polling_confirmed():
-    """Verify CONFIRMED returns vid, skey, and confirmation code."""
+    """Verify CONFIRMED returns wx_errcode 405 with wx_code."""
     reset_mock_state()
-    set_mock_state({"qr_status": "CONFIRMED", "current_vid": 98765432, "current_skey": "valid_skey_xyz"})
-    status, _, body = api_request("POST", "/web/getlogininfo")
+    set_mock_state({"qr_status": "CONFIRMED"})
+    status, _, body = api_request("GET", "/connect/l/qrconnect?f=json&uuid=u1")
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    assert data["vid"] == 98765432
-    assert data["skey"] == "valid_skey_xyz"
-    assert "code" in data
-    assert data.get("wxNickName") == "KiikoReader"
+    assert data["wx_errcode"] == 405
+    assert data.get("wx_code")
 
 
 # ==============================================================================
-# Feature 9: POST /weblogin Initial Device Login (deviceType=4)
+# Feature 9: POST /login Initial Device Login (deviceType=3 BOOX)
 # ==============================================================================
+
+def _signed_login_payload(extra: dict) -> dict:
+    dev = extra.get("deviceId", "eink_boox_01")
+    ts = 1700000000123
+    rnd = 654321
+    payload = {
+        "deviceId": dev,
+        "installId": "mock_install_01",
+        "deviceType": 3,
+        "deviceName": "BOOX",
+        "timestamp": ts,
+        "random": rnd,
+        "signature": weread_mock_server.eink_login_signature(ts, dev, rnd),
+    }
+    payload.update(extra)
+    return payload
+
 
 def test_f9_weblogin_device_type_4_request():
-    """Verify POST /weblogin sends deviceType=4 and auth code."""
+    """Verify signed POST /login with deviceType=3, BOOX and wx_code succeeds."""
     reset_mock_state()
-    body_payload = {"deviceType": 4, "code": "mock_qr_code_xyz123"}
-    status, headers, body = api_request("POST", "/weblogin", body_payload)
+    body_payload = _signed_login_payload({"code": "mock_wx_code_xyz123"})
+    status, _, body = api_request("POST", "/login", body_payload)
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert "accessToken" in data
@@ -213,41 +234,40 @@ def test_f9_weblogin_device_type_4_request():
 
 
 def test_f9_weblogin_device_type_4_tokens():
-    """Verify weblogin returns webLoginVid and access tokens."""
+    """Verify POST /login returns vid and access/refresh tokens."""
     reset_mock_state()
     set_mock_state({"current_vid": 55667788, "access_token": "token_abc_123", "refresh_token": "refresh_def_456"})
-    status, _, body = api_request("POST", "/weblogin", {"deviceType": 4})
+    status, _, body = api_request("POST", "/login", _signed_login_payload({"code": "mock_wx_code_xyz123"}))
     assert status == 200
     data = json.loads(body.decode("utf-8"))
-    assert data["webLoginVid"] == "55667788"
+    assert data["vid"] == 55667788
     assert data["accessToken"] == "token_abc_123"
     assert data["refreshToken"] == "refresh_def_456"
 
 
 def test_f9_weblogin_cookie_extraction():
-    """Verify Set-Cookie headers contain wr_vid, wr_skey, wr_rt."""
+    """Verify E-Ink 2.1.2 /login sets no Set-Cookie headers (header-token auth only)."""
     reset_mock_state()
-    status, headers, _ = api_request("POST", "/weblogin", {"deviceType": 4})
+    status, headers, _ = api_request("POST", "/login", _signed_login_payload({"code": "mock_wx_code_xyz123"}))
     assert status == 200
-    cookie_hdr = headers.get("Set-Cookie", "")
-    assert "wr_vid=" in cookie_hdr
-    assert "wr_skey=" in cookie_hdr
-    assert "wr_rt=" in cookie_hdr
+    assert "Set-Cookie" not in headers and "set-cookie" not in headers
 
 
 def test_f9_weblogin_session_assembly():
-    """Verify assembling weread_auth_session_t dictionary from login response."""
+    """Verify assembling E-Ink 2.1.2 weread_auth_session_t dictionary from /login response."""
     response_data = {
-        "webLoginVid": "12345678",
+        "vid": 12345678,
         "accessToken": "mock_access_token_token",
         "refreshToken": "mock_refresh_token_xyz",
     }
     session = {
-        "vid": response_data["webLoginVid"],
-        "skey": response_data["accessToken"],
+        "protocol": "eink212",
+        "vid": str(response_data["vid"]),
         "access_token": response_data["accessToken"],
         "refresh_token": response_data["refreshToken"],
-        "device_id": "esp32_device_001",
+        "device_id": "eink_boox_01",
+        "install_id": "mock_install_01",
+        "device_name": "BOOX",
         "updated_at": int(time.time()),
     }
     assert session["vid"] == "12345678"
@@ -256,24 +276,27 @@ def test_f9_weblogin_session_assembly():
 
 
 def test_f9_weblogin_bad_request_handling():
-    """Verify client handles error when auth code is invalid (400 Bad Request)."""
+    """Verify server rejects invalid login signature and /login error injection."""
     reset_mock_state()
-    set_mock_state({"endpoint_errors": {"/weblogin": {"status": 400, "body": {"errcode": -400, "errmsg": "Invalid confirmation code"}}}})
-    status, _, body = api_request("POST", "/weblogin", {"deviceType": 4, "code": "bad_code"})
+    bad = _signed_login_payload({"code": "mock_wx_code_xyz123", "signature": "0" * 64})
+    status, _, _ = api_request("POST", "/login", bad)
+    assert status == 400
+
+    set_mock_state({"endpoint_errors": {"/login": {"status": 400, "body": {"errcode": -400, "errmsg": "Invalid confirmation code"}}}})
+    status, _, body = api_request("POST", "/login", _signed_login_payload({"code": "bad_code"}))
     assert status == 400
     data = json.loads(body.decode("utf-8"))
     assert data["errcode"] == -400
 
 
 # ==============================================================================
-# Feature 10: POST /weblogin Session Renewal (deviceType=7) & Replay
+# Feature 10: POST /login Session Renewal (refreshToken) & Replay
 # ==============================================================================
 
 def test_f10_token_expiration_renewal_trigger():
-    """Verify encountering -2013 triggers renewal request with deviceType=7."""
+    """Verify encountering -2013 triggers signed renewal POST /login with refreshToken."""
     reset_mock_state()
-    # 1. First trigger renewal request
-    status, _, body = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7, "refreshToken": "old_token"})
+    status, _, body = api_request("POST", "/login", _signed_login_payload({"refreshToken": "old_refresh"}))
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     assert data["accessToken"] == "mock_renewed_access_token"
@@ -295,21 +318,18 @@ def test_f10_renewal_token_storage():
 def test_f10_single_replay_succeeds():
     """Verify client replays original request once after renewal and succeeds."""
     reset_mock_state()
-    # Simulate first request failing with -2013
     fail_state = {"force_error": {"status": 401, "body": {"errcode": -2013, "errmsg": "session expired"}}}
     set_mock_state(fail_state)
 
-    status1, _, body1 = api_request("GET", "/shelf/sync")
+    status1, _, body1 = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
     assert status1 == 401
     assert json.loads(body1.decode("utf-8"))["errcode"] == -2013
 
-    # Renewal occurs
     set_mock_state({"force_error": None})
-    status_renew, _, _ = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
+    status_renew, _, _ = api_request("POST", "/login", _signed_login_payload({"refreshToken": "old_refresh"}))
     assert status_renew == 200
 
-    # Replay request
-    status2, _, body2 = api_request("GET", "/shelf/sync")
+    status2, _, body2 = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
     assert status2 == 200
     assert "books" in json.loads(body2.decode("utf-8"))
 
@@ -322,14 +342,11 @@ def test_f10_replay_limit_aborts_loop():
     def execute_with_renewal():
         nonlocal replay_count
         while True:
-            # Simulate endpoint always returning -2013
             errcode = -2013
             if errcode == -2013:
                 if replay_count >= max_replays:
                     return "AUTH_FAILED_ABORT"
                 replay_count += 1
-                # Execute renewal (which succeeds)
-                # Next loop iteration is replay
                 continue
             return "SUCCESS"
 
@@ -339,16 +356,15 @@ def test_f10_replay_limit_aborts_loop():
 
 
 def test_f10_renewal_on_code_2012():
-    """Verify -2012 (login required) similarly triggers the session renewal flow."""
+    """Verify -2012 (login required) triggers signed /login refresh flow."""
     reset_mock_state()
     set_mock_state({"force_error": {"status": 401, "body": {"errcode": -2012, "errmsg": "login required"}}})
-    status, _, body = api_request("GET", "/shelf/sync")
+    status, _, body = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0")
     assert status == 401
     data = json.loads(body.decode("utf-8"))
     assert data["errcode"] == -2012
-    # Verify renewal endpoint is accessible
     set_mock_state({"force_error": None})
-    r_status, _, r_body = api_request("POST", "/weblogin?deviceType=7", {"deviceType": 7})
+    r_status, _, _ = api_request("POST", "/login", _signed_login_payload({"refreshToken": "old_refresh"}))
     assert r_status == 200
 
 
@@ -483,20 +499,21 @@ def test_f12_strip_vid_on_untrusted():
 
 
 def test_f12_allow_credentials_on_trusted_domain():
-    """Verify requests with sensitive credentials pass normally without leakage warnings on trusted endpoints."""
+    """Verify E-Ink accessToken+vid pass without Cookie while Cookie is rejected on trusted endpoints."""
     reset_mock_state()
-    status, _, body = api_request(
+    status, _, _ = api_request(
         "GET",
-        "/shelf/sync",
+        "/shelf/sync?synckey=0&lectureSynckey=0",
         headers={
-            "Cookie": "wr_vid=12345678; wr_skey=valid_skey",
             "accessToken": "valid_token",
             "vid": "12345678",
         },
     )
     assert status == 200
+    c_status, _, c_body = api_request("GET", "/shelf/sync?synckey=0&lectureSynckey=0", headers={"Cookie": "wr_vid=123"})
+    assert c_status == 403 and "cookie" in json.loads(c_body.decode("utf-8"))["leaked"]
     # Also verify untrusted request without sensitive headers succeeds
-    u_status, _, u_body = api_request("GET", "/untrusted/image.jpg", headers={"User-Agent": "KiikoReader"})
+    u_status, _, _ = api_request("GET", "/untrusted/image.jpg", headers={"User-Agent": "KiikoReader"})
     assert u_status == 200
 
 

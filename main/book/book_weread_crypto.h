@@ -2,9 +2,9 @@
  * SPDX-FileCopyrightText: 2026 kiikoread
  * SPDX-License-Identifier: LicenseRef-Kiikoread-Personal-Study-1.0
  *
- * 中文：微信读书传输加解密、归档解包（ZipCrypto ZIP / USTAR TAR）与 Web 进度签名。
+ * 中文：微信读书传输加解密、归档解包（ZipCrypto ZIP / USTAR TAR）与 E-Ink 2.1.2 签名。
  * English: WeRead transport decryption, archive unpacking (ZipCrypto ZIP / USTAR TAR),
- *          and Web reading-progress signing.
+ *          and E-Ink 2.1.2 protocol signing.
  */
 #pragma once
 #include <stdio.h>
@@ -77,21 +77,50 @@ esp_err_t book_weread_unpack_zip_file(FILE *archive, const uint8_t *password, si
                                      book_weread_archive_chunk_fn sink, void *ctx);
 esp_err_t book_weread_unpack_tar_file(FILE *archive, book_weread_archive_chunk_fn sink, void *ctx);
 
-/// 对 bookId / chapterUid / timestamp 执行微信读书 Web 混淆编码。
-/// Encode a bookId, chapterUid, or timestamp using WeRead web obfuscation.
-bool book_weread_encode_web_id(const char *value, char *out, size_t cap);
+#define WEREAD_EINK_DEFAULT_GUEST_TOKEN "5ecdcfd7f"
 
-/// 由 User-Agent 生成 Web 端 `appId` 指纹。
-/// Compute the WeRead web `appId` fingerprint from the User-Agent string.
-bool book_weread_generate_web_app_id(const char *user_agent, char *out, size_t cap);
+typedef struct {
+    const char *vid;
+    const char *device_id;
+    const char *install_id;
+    const char *book_id;
+    uint32_t book_version;
+    uint32_t chapter_uid;
+    uint32_t chapter_idx;
+    uint32_t chapter_offset;
+    const char *summary;
+    uint32_t reading_time;
+    int64_t end_timestamp;
+    int64_t now_timestamp;
+    unsigned random_val;
+    unsigned outer_random;
+    const char *guest_token;
+    const char *config_token;
+    const char *time_zone;
+    bool time_only;
+} book_weread_eink_report_t;
 
-/// 生成 `POST https://weread.qq.com/web/book/read` 的完整已签名 JSON 请求体。
-/// Build the signed JSON payload (including `s`) for POST https://weread.qq.com/web/book/read.
-bool book_weread_build_web_read_body(const char *book_id, uint32_t chapter_uid,
-                                     uint32_t chapter_idx, uint32_t chapter_offset,
-                                     uint32_t progress, const char *summary,
-                                     int64_t timestamp, const char *user_agent,
-                                     char *out, size_t out_cap);
+/// 计算 SHA-256 小写十六进制摘要。/ Compute lowercase hex SHA-256 digest.
+bool book_weread_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
+
+/// 生成 E-Ink 2.1.2 `/login` 请求签名: sha256("<timestamp_ms><deviceId><random>")。
+/// Compute E-Ink 2.1.2 `/login` signature: sha256("<timestamp_ms><deviceId><random>").
+bool book_weread_eink_login_signature(int64_t timestamp_ms, const char *device_id,
+                                      unsigned random_val, char out_sig[65]);
+
+/// 执行 E-Ink 2.1.2 报告签名变换（REMAP + "5a6f1" + 排序 + rotate + 双 SHA-256）。
+/// Compute the E-Ink 2.1.2 report signature (REMAP + "5a6f1" + byte sort + rotate + double SHA-256).
+bool book_weread_eink_sign(const char *const *parts, size_t part_count, char out_sig[65]);
+
+/// 生成 E-Ink 2.1.2 `POST /book/read` 已签名 JSON 请求体。
+/// Build the signed JSON payload for E-Ink 2.1.2 `POST /book/read`.
+bool book_weread_build_eink_read_body(const book_weread_eink_report_t *req,
+                                      char *out, size_t out_cap);
+
+/// 生成 E-Ink 2.1.2 `POST /book/batchUploadProgress` 已签名 JSON 请求体（离线位置补报或纯时长）。
+/// Build the signed JSON payload for E-Ink 2.1.2 `POST /book/batchUploadProgress`.
+bool book_weread_build_eink_batch_body(const book_weread_eink_report_t *req,
+                                       char *out, size_t out_cap);
 
 #ifdef __cplusplus
 }

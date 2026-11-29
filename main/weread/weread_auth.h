@@ -35,26 +35,33 @@ esp_err_t weread_auth_init(const char *storage_root);
 const char *weread_auth_get_storage_root(void);
 
 /**
- * @brief Retrieve the persistent device ID (e.g. "eink550e8400-...").
+ * @brief Retrieve the persistent device ID (e.g. "eink334691225...").
  *
  * @return const char* Device ID string.
  */
 const char *weread_auth_get_device_id(void);
 
 /**
- * @brief Retrieve the device model/brand name (e.g. "KiikoReader").
+ * @brief Retrieve the persistent install ID (e.g. "eink31...").
+ *
+ * @return const char* Install ID string.
+ */
+const char *weread_auth_get_install_id(void);
+
+/**
+ * @brief Retrieve the device model/brand name ("BOOX").
  *
  * @return const char* Device name string.
  */
 const char *weread_auth_get_device_name(void);
 
 /**
- * @brief Start a new QR code login session.
+ * @brief Start a new WeChat SDK QR code login session.
  *
- * Calls GET /web/getuid?platform=desktop, parses session UID,
- * and builds the QR confirmation URL: https://weread.qq.com/web/confirm?pf=2&uid=<uid>.
+ * Calls GET /wxticket?nonceStr=weread and GET open.weixin.qq.com/connect/sdk/qrconnect,
+ * returning UUID and https://open.weixin.qq.com/connect/confirm?uuid=<uuid>.
  *
- * @param out_uid Buffer to receive temporary session UID.
+ * @param out_uid Buffer to receive temporary session UUID.
  * @param uid_cap Capacity of out_uid buffer.
  * @param out_qr_url Buffer to receive full QR code URL for rendering.
  * @param qr_url_cap Capacity of out_qr_url buffer.
@@ -63,12 +70,12 @@ const char *weread_auth_get_device_name(void);
 esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr_url, size_t qr_url_cap);
 
 /**
- * @brief Poll QR scan confirmation status.
+ * @brief Poll WeChat QR scan confirmation status.
  *
- * Calls POST /web/getlogininfo?platform=desktop with {"uid": "<uid>"}.
- * Decodes status into out_state. When CONFIRMED, populates out_code.
+ * Calls GET long.open.weixin.qq.com/connect/l/qrconnect?f=json&uuid=<uid>[&last=...].
+ * Decodes status into out_state. When CONFIRMED, populates out_code with wx_code.
  *
- * @param uid The session UID obtained from start_qr_login.
+ * @param uid The session UUID obtained from start_qr_login.
  * @param out_state Pointer to receive decoded QR state.
  * @param out_code Buffer to receive authorization code upon confirmation.
  * @param code_cap Capacity of out_code buffer.
@@ -77,9 +84,9 @@ esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr
 esp_err_t weread_auth_poll_qr_login(const char *uid, weread_qr_state_t *out_state, char *out_code, size_t code_cap);
 
 /**
- * @brief Exchange QR confirmation code for persistent device tokens.
+ * @brief Exchange WeChat QR confirmation code for persistent E-Ink 2.1.2 tokens.
  *
- * Calls POST /weblogin?deviceType=4 with device login parameters.
+ * Calls signed POST /login with deviceType=3 and installId.
  * Updates internal session state and atomically saves to auth.json.
  *
  * @param code Authorization code.
@@ -91,7 +98,7 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
 /**
  * @brief Automatically renew an expired session using the refresh token.
  *
- * Calls POST /weblogin?deviceType=7&isFromweb=0 with vid, refreshToken, deviceId, deviceName.
+ * Calls signed POST /login with deviceType=3 and refreshToken.
  * Updates internal session state and saves updated session to auth.json.
  *
  * @param session Pointer to session to renew (if NULL, renews current active session).

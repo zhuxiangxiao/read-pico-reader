@@ -26,7 +26,11 @@ static bool cancel(void *ctx) { (void)ctx; return stop; }
 static esp_err_t request(const char *url, const char *method, const char *headers, const char *body,
                         char **out, size_t *len, int *status, void *ctx) {
     (void)method; (void)headers; (void)body; (void)ctx; ++requests; *status = 200;
-    const char *r = strstr(url, "/book/chapterInfos") ? mode==9?
+    const char *r = strstr(url, "/book/chapterInfos") ? mode==12?
+        "{\"data\":[{\"bookId\":\"test_book_101\",\"synckey\":4,\"clearAll\":1,\"bookVersion\":100,\"updated\":[{\"chapterUid\":5,\"chapterIdx\":1,\"title\":\"外链章\",\"tar\":\"https://res.weread.qq.com/res/wrepub.tar\"}]}]}":
+        mode==13?
+        "{\"data\":[{\"bookId\":\"test_book_101\",\"synckey\":5,\"clearAll\":1,\"bookVersion\":100,\"updated\":[{\"chapterUid\":6,\"chapterIdx\":1,\"title\":\"缺tar章\",\"tar\":\"https://res.weread.qq.com/res/missing.tar\"}]}]}":
+        mode==9?
         "{\"data\":[{\"bookId\":\"test_book_101\",\"synckey\":3,\"clearAll\":1,\"bookVersion\":100,\"updated\":[{\"chapterUid\":4,\"chapterIdx\":1,\"title\":\"混淆章\"}]}]}":
         mode==8?
         "{\"data\":[{\"bookId\":\"test_book_101\",\"synckey\":2,\"clearAll\":1,\"bookVersion\":100,\"updated\":[{\"chapterUid\":3,\"chapterIdx\":1,\"title\":\"脚注章\"}]}]}":
@@ -38,6 +42,15 @@ static esp_err_t download(const char *url, const char *headers, FILE *out, size_
     weread_cancel_fn cancelled, void *cancel_ctx, weread_download_info_t *info, void *ctx) {
     (void)ctx; ++downloads;
     assert(strstr(headers, "accessToken: test-token"));
+    if (strstr(url, "res/wrepub.tar")) {
+        FILE *f = fopen("build/weread-tests/wrepub.tar", "rb"); assert(f);
+        info->status = 200;
+        char buf[128]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f))) { assert(fwrite(buf, 1, n, out) == n); info->bytes += n; }
+        fclose(f); return ESP_OK;
+    }
+    if (strstr(url, "res/missing.tar")) { info->status = 404; return ESP_OK; }
+    if (mode == 10) { info->status = 429; return ESP_OK; }
     if (mode == 1) { info->status = 402; return ESP_OK; }
     if (mode == 2) { info->status = 499; return ESP_OK; }
     if (mode == 3) {
@@ -46,8 +59,12 @@ static esp_err_t download(const char *url, const char *headers, FILE *out, size_
         mode = 0; return ESP_OK;
     }
     bool txt = strstr(url, "bookType=txt") != NULL;
-    if (!txt) assert(strstr(url, "chapters=0,") || strstr(url, "chapters=2") || strstr(url,"chapters=3") || strstr(url,"chapters=4"));
-    const char *fixture = txt ? "tools/fixtures/weread/sample_txt_chapter1.tar" :
+    assert(strstr(url, "quote=&release=1&stopAutoPayWhenBNE=1&preload=0&preview=0&offline=0"));
+    if (!txt) assert(strstr(url, "chapters=0,") || strstr(url, "chapters=2") || strstr(url,"chapters=3") || strstr(url,"chapters=4") || strstr(url,"chapters=5") || strstr(url,"chapters=6") || strstr(url,"chapters=7") || strstr(url,"chapters=99"));
+    const char *fixture = (txt && mode == 14) ? "build/weread-tests/utf16.tar" :
+        txt ? "tools/fixtures/weread/sample_txt_chapter1.tar" :
+        mode == 12 || mode == 13 ? "build/weread-tests/wrepub.zip" :
+        mode == 11 ? "build/weread-tests/missing-info.zip" :
         mode == 9 ? "build/weread-tests/obfuscated.zip" :
         mode == 8 ? "build/weread-tests/notes.zip" : mode == 7 ? "build/weread-tests/no-version.zip" :
         mode == 4 ? "tools/fixtures/weread/corrupted_crc.zip" :
@@ -73,9 +90,27 @@ static bool large_sink(void *ctx, const char *name, const uint8_t *data, size_t 
     for (size_t i = 0; i < n; ++i) assert(data[i] == 'x');
     expanded += n; ++chunks; return true;
 }
-static size_t source_file(const char *root,const char *leaf,char *out,size_t cap) {
-    char path[600];snprintf(path,sizeof(path),"%s/%s",root,leaf);
-    FILE *f=fopen(path,"rb");assert(f);size_t n=fread(out,1,cap-1,f);assert(feof(f));fclose(f);out[n]=0;return n;
+typedef struct { const char *leaf; char *out; size_t cap, len; bool found; } fixture_entry_ctx_t;
+static bool fixture_unpack_entry(void *ctx, const char *name, const uint8_t *bytes, size_t n) {
+    fixture_entry_ctx_t *c = ctx;
+    if (strcmp(name, c->leaf)) return true;
+    assert(n < c->cap);
+    memcpy(c->out, bytes, n);
+    c->out[n] = 0;
+    c->len = n;
+    c->found = true;
+    return false;
+}
+static size_t source_file(const char *dir,const char *leaf,char *out,size_t cap) {
+    (void)dir;
+    FILE *f=fopen("build/weread-tests/notes.zip","rb");assert(f);
+    assert(!fseek(f,0,SEEK_END));long sz=ftell(f);assert(sz>0);rewind(f);
+    uint8_t *zip=malloc((size_t)sz);assert(zip&&fread(zip,1,(size_t)sz,f)==(size_t)sz);fclose(f);
+    fixture_entry_ctx_t c={leaf,out,cap,0,false};
+    (void)book_weread_unpack_zip(zip,(size_t)sz,(const uint8_t *)"test_password_123",strlen("test_password_123"),fixture_unpack_entry,&c);
+    free(zip);
+    assert(c.found);
+    return c.len;
 }
 static void merged_notes(void) {
     mode=8;char *body=NULL;size_t len=0;html_text_t parsed={0};
@@ -240,6 +275,18 @@ int main(void) {
     assert(expanded == 2u * 1024u * 1024u && chunks >= 512);
     large=fopen("build/weread-tests/multichunk.zip","rb");assert(large);
     assert(book_weread_unpack_zip_file(large,NULL,0,random_sink,NULL)==ESP_OK&&random_expanded==300000);fclose(large);
+    mode = 10; assert(weread_chapter_load("test_book_101", 99, &text, &len) == ESP_ERR_TIMEOUT && !text);
+    mode = 11; assert(weread_chapter_load("test_book_101", 7, &text, &len) == ESP_OK && strstr(text, "无info回退正文")); free(text);
+    mode = 14; assert(weread_chapter_load("txt_book_202", 2, &text, &len) == ESP_OK && strstr(text, "UTF16文本正文")); free(text);
+    mode = 12; assert(weread_toc_sync("test_book_101") == ESP_OK && weread_chapter_load("test_book_101", 5, &text, &len) == ESP_OK);
+    assert(strstr(text, "wrepub/ext_pic.png") != NULL && !strstr(text, "https://res.weread.qq.com/wrepub/")); free(text);
+    assert(book_weread_open("weread://test_book_101") == ESP_OK);
+    { uint8_t *img = NULL; size_t ilen = 0; bool png = false;
+      assert(book_weread_image(0, "wrepub/ext_pic.png", &img, &ilen, &png) == ESP_OK && png && ilen == 12 && !memcmp(img + 8, "EXT1", 4));
+      free(img); }
+    book_weread_close();
+    mode = 13; assert(weread_toc_sync("test_book_101") == ESP_OK && weread_chapter_load("test_book_101", 6, &text, &len) == ESP_OK && strstr(text, "外链插图")); free(text);
+    mode = 0;
     weread_shelf_clear(); weread_auth_clear_session();
     puts("WeRead chapters: encrypted ZIP, TAR, ordered assembly, offline, cancellation, 402/499/-2063 and bounded inflation passed.");
     return 0;

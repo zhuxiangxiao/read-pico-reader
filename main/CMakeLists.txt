@@ -445,19 +445,20 @@ set(weread_cold_size_sources
 set(weread_size_sources ${weread_cold_size_sources})
 if(NOT KIIKO_BOARD_METALIO47)
     list(APPEND weread_size_sources html_text.c book_epub.c book_txt.c book_source.c zip_reader.c
-        app_book.c ui_shelf.c ui_kit.c book_progress.c)
+        app_book.c ui_shelf.c ui_kit.c book_progress.c book_shelf_page_cache.c book_cover_jobs.c
+        app_loop.c app_main.c ui_glass.c ui_gesture.c ui_reader_background.c metalio_cover_cache.c)
 endif()
 foreach(weread_source IN LISTS kiiko_selected_sources)
     get_filename_component(weread_source_name "${weread_source}" NAME)
     if(weread_source_name IN_LIST weread_size_sources)
         set_source_files_properties("${weread_source}" PROPERTIES COMPILE_OPTIONS "-Os")
         # IDF6.1 GCC supports Oz; cold UI/setup/update code makes room for the shared shelf without changing assets or slots.
-        if(weread_source_name MATCHES "^(settings|app_device_settings|app_onboarding|app_files|app_cloud_sync|app_font_pick|app_transfer|app_image|book_xteink_sync|book_history_backup|book_lock_collage|book_lock_bookmark|book_store|weread_auth|ota_update|ota_online|ota_release|vcom_setup|ui_wallpaper|ui_menu|ui_nav|ui_text_input|ui_text_edit|ui_quick_menu_input|ui_wifi_qr|ui_pinpad|ui_power_dialog|ui_ime|ui_keyboard|datamatrix|ui_online_fonts|online_font_store|online_font|app_boot_recovery|app_dashboard|ui_home_clock|lock_screen|lock_pin|lock_pin_flow|setup_state|factory_reset|time_service|sleep|crash_note|sd_recovery|pmu_selftest|debug_panel|file_tree|file_search|usb_storage|book_added|book_ticket|book_excerpt|book_cover_auto|book_image_header|ui_home_widget|ui_quick_menu|ui_ai_menu|ui_lock_feedback|ui_avatar|app_weread|book_source_weread|book_weread_crypto|weread_client|weread_store|weread_shelf|weread_toc|weread_progress|weread_position|weread_runtime)\\.c$")
+        if(weread_source_name MATCHES "^(settings|app_device_settings|app_onboarding|app_files|app_cloud_sync|app_font_pick|app_transfer|app_image|book_xteink_sync|book_history_backup|book_lock_collage|book_lock_bookmark|book_store|weread_auth|ota_update|ota_online|ota_release|vcom_setup|ui_wallpaper|ui_menu|ui_nav|ui_text_input|ui_text_edit|ui_quick_menu_input|ui_wifi_qr|ui_pinpad|ui_power_dialog|ui_ime|ui_keyboard|datamatrix|ui_online_fonts|online_font_store|online_font|app_boot_recovery|app_dashboard|ui_home_clock|lock_screen|lock_pin|lock_pin_flow|setup_state|factory_reset|time_service|sleep|crash_note|sd_recovery|pmu_selftest|debug_panel|file_tree|file_search|usb_storage|book_added|book_ticket|book_excerpt|book_cover_auto|book_image_header|ui_home_widget|ui_quick_menu|ui_ai_menu|ui_lock_feedback|ui_avatar|app_weread|book_source_weread|book_weread_crypto|weread_client|weread_store|weread_shelf|weread_toc|weread_chapter|weread_progress|weread_position|weread_runtime)\\.c$")
             set_source_files_properties("${weread_source}" PROPERTIES COMPILE_OPTIONS "-Oz;-fno-inline-small-functions;-Wno-error=format-truncation")
         endif()
-        # Pico 应用槽更紧：封面裁剪/缩放也走 Oz；S31 保留 Os 以免书架封面生成变慢。
-        # Pico app slots are tighter: cover crop/scale also uses Oz; S31 keeps Os so shelf cover generation stays fast.
-        if(NOT KIIKO_BOARD_METALIO47 AND weread_source_name STREQUAL "book_cover.c")
+        # Pico 应用槽更紧：冷解析/调度/封面裁剪/缓存管理也走 Oz；S31 保留 Os 以免书架封面生成变慢。
+        # Pico app slots are tighter: cold parsers/dispatch/cover crop/cache helpers also use Oz; S31 keeps Os so shelf cover generation stays fast.
+        if(NOT KIIKO_BOARD_METALIO47 AND weread_source_name MATCHES "^(book_cover|book_epub|book_txt|html_text|book_source|zip_reader|book_weread_cover|book_toc|book_title|book_progress|book_index_cache|book_shelf_page_cache|book_cover_jobs|app_loop|app_main|boot_state|app_registry|ui_shelf|ui_click_feedback|ui_glass|ui_gesture|ui_reader_background|metalio_cover_cache)\\.c$")
             set_source_files_properties("${weread_source}" PROPERTIES COMPILE_OPTIONS "-Oz;-fno-inline-small-functions;-Wno-error=format-truncation")
         endif()
     endif()

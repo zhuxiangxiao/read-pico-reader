@@ -70,7 +70,8 @@ def test_comb1_token_expiry_x_chapter_download_streaming() -> None:
             "accessToken": "mock_access_token_expired",
             "refreshToken": "mock_refresh_token_valid",
             "deviceId": "eink-dev-test",
-            "deviceName": "KiikoReader",
+            "installId": "mock_install_01",
+            "deviceName": "BOOX",
             "updatedAt": int(time.time()),
         })
 
@@ -106,11 +107,11 @@ def test_comb1_token_expiry_x_chapter_download_streaming() -> None:
             f"Expected renewed access token, got {updated_auth.get('accessToken')}"
         )
 
-        # Verify history shows: download -> weblogin renewal -> replayed download
+        # Verify history shows: download -> /login renewal -> replayed download
         hist = client.mock_get_history()
         actions = [item["path"] for item in hist]
         assert "/book/chapterdownload" in actions
-        assert "/weblogin" in actions
+        assert "/login" in actions
         # Chapter download appeared at least twice (initial attempt + replay)
         ch_calls = [item for item in hist if item["path"] == "/book/chapterdownload"]
         assert len(ch_calls) >= 2, f"Expected initial attempt + replay, found {len(ch_calls)}"
@@ -206,6 +207,16 @@ def test_comb3_cloud_progress_conflict_x_offline_reading() -> None:
         storage = WereadStorage(temp_dir)
         client = WereadClient(port, storage)
         client.mock_reset()
+        storage.save_auth({
+            "protocol": "eink212",
+            "vid": "12345678",
+            "accessToken": "mock_access_token_token",
+            "refreshToken": "mock_refresh_token_xyz",
+            "deviceId": "eink-dev-test",
+            "installId": "mock_install_01",
+            "deviceName": "BOOX",
+            "updatedAt": int(time.time()),
+        })
 
         # 1. Offline reading generates local progress
         client.set_wifi_enabled(False)
@@ -631,7 +642,7 @@ def test_comb10_version_expiration_2063_x_shared_resource_invalidation() -> None
         assert storage.get_shared_resource("test_book_101", "Styles/main.css") is None
         assert storage.load_chapter_html("test_book_101", 1) is None
 
-        # b) Refetch syncbook to get updated bookVersion
+        # b) Refetch /book/info to get updated bookVersion
         client.mock_set_state({"endpoint_errors": {}})  # Server returns new version
         details = client.sync_book_details(["test_book_101"])
         assert len(details) == 1

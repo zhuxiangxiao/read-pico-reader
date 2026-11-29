@@ -8,3 +8,6 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES bt nvs_flash esp_timer read_pico
 )
+if(NOT KIIKO_BOARD_METALIO47)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -Oz -fno-inline-small-functions -Wno-error=format-truncation)
+endif()

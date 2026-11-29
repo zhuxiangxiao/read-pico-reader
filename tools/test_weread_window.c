@@ -59,7 +59,7 @@ static esp_err_t request(const char *url,const char *method,const char *headers,
         assert(weread_reader_stage(&stage,&bytes)&&stage==WEREAD_STAGE_TOC&&!bytes);
         assert(weread_reader_stage_text(label,sizeof(label))&&!strcmp(label,"正在获取目录…"));
         record_stage();
-    }else if(capture_stages&&strstr(url,"/shelf/syncbook")){
+    }else if(capture_stages&&strstr(url,"/book/info")){
         weread_stage_t stage;uint64_t bytes;char label[64];
         assert(weread_reader_stage(&stage,&bytes)&&stage==WEREAD_STAGE_PROGRESS&&!bytes);
         assert(weread_reader_stage_text(label,sizeof(label))&&!strcmp(label,"正在同步进度…"));
@@ -76,8 +76,14 @@ static esp_err_t request(const char *url,const char *method,const char *headers,
             used+=(size_t)snprintf(text+used,sizeof(text)-used,"%s{\"chapterUid\":%u,\"chapterIdx\":%u,\"title\":\"UID%u-v%u\"}",i?",":"",uids[i],index,uids[i],server_version);
         }
         snprintf(text+used,sizeof(text)-used,"]}]}");r=text;
-    }else if(strstr(url,"/book/read"))r="{\"succ\":true}";
-    else {
+    }else if(strstr(url,"/book/read")||strstr(url,"/book/batchUploadProgress"))r="{\"succ\":true}";
+    else if(strstr(url,"/feature"))r="{\"feature\":{\"guest_token\":\"win_gt\"}}";
+    else if(strstr(url,"/config"))r="{\"token\":\"win_ct\"}";
+    else if(strstr(url,"/book/info")){
+        snprintf(text,sizeof(text),"{\"bookId\":\"window_book\",\"title\":\"Window\",\"format\":\"epub\",\"bookVersion\":%u}",server_version);r=text;
+    }else if(strstr(url,"/book/getProgress")){
+        snprintf(text,sizeof(text),"{\"bookId\":\"window_book\",\"book\":{\"chapterUid\":11,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0}}");r=text;
+    }else{
         snprintf(text,sizeof(text),"{\"synckey\":1,\"books\":[{\"bookId\":\"window_book\",\"title\":\"Window\",\"format\":\"epub\",\"bookVersion\":%u}],\"bookProgress\":[{\"bookId\":\"window_book\",\"chapterUid\":11,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0}]}",server_version);r=text;
     }
     *out=strdup(r);assert(*out);*len=strlen(*out);return ESP_OK;
@@ -229,7 +235,7 @@ int main(int argc,char **argv){
         uint32_t version=999;assert(book_weread_cached_version("window_book",&version)&&version==100);
         char *body=NULL;size_t length=0;assert(weread_chapter_load_cached("window_book",11,&body,&length)==ESP_OK&&strstr(body,"Chapter 11"));free(body);
         book_weread_close();
-        char old_manifest[512];assert(wr_cache_path("window_book","chapter-11.json",old_manifest,sizeof(old_manifest))==ESP_OK);
+        char old_manifest[512];assert(weread_chapter_manifest_path("window_book",11,old_manifest,sizeof(old_manifest))==ESP_OK);
         assert(!unlink(old_manifest));
         assert(weread_runtime_start(WR_JOB_OPEN,"window_book",NULL));weread_result_t r=completed();
         assert(r.error==ESP_OK&&!r.conflict&&r.open_ready);weread_runtime_result_free(&r);

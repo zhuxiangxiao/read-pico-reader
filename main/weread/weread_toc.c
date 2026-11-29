@@ -24,6 +24,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int compare(const void *a, const void *b) {
     const weread_chapter_info_t *x = a, *y = b;
@@ -34,6 +35,24 @@ static int compare(const void *a, const void *b) {
 static int compare_uid(const void *a, const void *b) {
     uint32_t x = ((const weread_chapter_info_t *)a)->uid, y = ((const weread_chapter_info_t *)b)->uid;
     return x == y ? 0 : x < y ? -1 : 1;
+}
+
+static WR_EXT_BSS struct {
+    char book_id[WEREAD_BOOK_ID_CAP];
+    char vid[WEREAD_VID_MAX_LEN];
+    char root[256];
+    bool valid;
+    bool absent;
+    cJSON *tars;
+} s_tar_cache;
+
+static void tar_cache_clear(void) {
+    cJSON_Delete(s_tar_cache.tars);
+    memset(&s_tar_cache, 0, sizeof(s_tar_cache));
+}
+
+void weread_toc_clear_tar_cache(void) { WR_GUARD;
+    tar_cache_clear();
 }
 
 void weread_toc_free(weread_toc_t *toc) {
@@ -337,14 +356,16 @@ static void js_check_nonzero_number(const char *s, size_t start, size_t end, boo
     cJSON_Delete(item);
 }
 
-static esp_err_t parse_chapter_slice(const char *s, size_t start, size_t end, weread_chapter_info_t *out) {
+static esp_err_t parse_chapter_slice(const char *s, size_t start, size_t end, weread_chapter_info_t *out,
+    char *tar_out, size_t tar_cap) {
     memset(out, 0, sizeof(*out));
+    if (tar_out && tar_cap) tar_out[0] = 0;
     js_iter_t it;
     if (!js_obj_begin(s, start, end, &it)) return ESP_ERR_INVALID_RESPONSE;
     bool seen_uid = false, uid_ok = false;
     bool seen_idx = false, idx_ok = false;
     bool seen_title = false, title_ok = false;
-    bool seen_level = false, seen_wc = false, seen_ut = false, oom = false;
+    bool seen_level = false, seen_wc = false, seen_ut = false, seen_tar = false, oom = false;
     size_t ks = 0, ke = 0, vs = 0, ve = 0;
     while (js_obj_next(&it, &ks, &ke, &vs, &ve)) {
         if (!seen_uid && js_str_equals(s, ks, ke, "chapterUid", false, &oom)) {
@@ -371,6 +392,13 @@ static esp_err_t parse_chapter_slice(const char *s, size_t start, size_t end, we
         } else if (!seen_ut && js_str_equals(s, ks, ke, "updateTime", false, &oom)) {
             seen_ut = true;
             if (js_uint_slice(s, vs, ve, &out->update_time) == ESP_ERR_NO_MEM) return ESP_ERR_NO_MEM;
+        } else if (!seen_tar && tar_out && tar_cap && js_str_equals(s, ks, ke, "tar", false, &oom)) {
+            seen_tar = true;
+            if (s[vs] == '"') {
+                esp_err_t err = js_copy_string_slice(s, vs, ve, tar_out, tar_cap);
+                if (err == ESP_ERR_NO_MEM) return err;
+                if (err != ESP_OK) tar_out[0] = 0;
+            }
         }
         if (oom) return ESP_ERR_NO_MEM;
     }
@@ -483,7 +511,7 @@ static esp_err_t decode_bytes(const char *s, size_t root_start, size_t root_end,
     js_iter_t arr;
     if (!js_arr_begin(s, ch_start, ch_end, &arr)) return ESP_ERR_INVALID_RESPONSE;
     while (js_arr_next(&arr, &vs, &ve)) {
-        esp_err_t err = parse_chapter_slice(s, vs, ve, &out->chapters[out->count]);
+        esp_err_t err = parse_chapter_slice(s, vs, ve, &out->chapters[out->count], NULL, 0);
         if (err != ESP_OK) return err;
         ++out->count;
     }
@@ -709,10 +737,37 @@ static esp_err_t scan_toc_root(const char *s, size_t root_start, size_t root_end
     return found ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
+static esp_err_t extract_nested_book_version(const char *s, size_t start, size_t end,
+    uint32_t *out, bool *found) {
+    *found = false;
+    if (!s || start >= end || s[start] != '{') return ESP_OK;
+    js_iter_t it;
+    if (!js_obj_begin(s, start, end, &it)) return ESP_ERR_INVALID_RESPONSE;
+    size_t ks = 0, ke = 0, vs = 0, ve = 0;
+    bool oom = false, has_bv = false, has_v = false;
+    uint32_t bv = 0, v = 0;
+    while (js_obj_next(&it, &ks, &ke, &vs, &ve)) {
+        if (!has_bv && js_str_equals(s, ks, ke, "bookVersion", false, &oom)) {
+            esp_err_t e = js_u32_slice(s, vs, ve, &bv);
+            if (e == ESP_ERR_NO_MEM) return e;
+            if (e == ESP_OK) has_bv = true;
+        } else if (!has_v && js_str_equals(s, ks, ke, "version", false, &oom)) {
+            esp_err_t e = js_u32_slice(s, vs, ve, &v);
+            if (e == ESP_ERR_NO_MEM) return e;
+            if (e == ESP_OK) has_v = true;
+        }
+        if (oom) return ESP_ERR_NO_MEM;
+    }
+    if (has_bv) { *out = bv; *found = true; }
+    else if (has_v) { *out = v; *found = true; }
+    return ESP_OK;
+}
+
 static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) { WR_MEMORY_SCOPE;
     if (!wr_valid_id(id)) return ESP_ERR_INVALID_ARG;
-    char path[512], url[768], payload[192];
+    char path[512], tar_path[512], url[768], payload[224];
     weread_toc_t old_toc = {0}, merged = {0};
+    cJSON *tars = NULL;
     char *raw_resp = NULL;
     size_t raw_len = 0;
     int status = 0;
@@ -722,6 +777,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     {
         WR_GUARD;
         err = wr_cache_path(id, "chapters.json", path, sizeof(path));
+        if (err == ESP_OK) err = wr_cache_path(id, "chapter_tars.json", tar_path, sizeof(tar_path));
         if (err != ESP_OK) return err;
         esp_err_t load_err = weread_toc_load(id, &old_toc);
         if (load_err == ESP_ERR_NO_MEM) return ESP_ERR_NO_MEM;
@@ -735,7 +791,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         }
         int un = snprintf(url, sizeof(url), "%s/book/chapterInfos", weread_client_get_base_url());
         int pn = snprintf(payload, sizeof(payload),
-            "{\"bookIds\":[\"%s\"],\"synckeys\":[%llu],\"updateTimes\":[%llu]}",
+            "{\"bookIds\":[\"%s\"],\"synckeys\":[%llu],\"updateTimes\":[%llu],\"maxfreeIdx\":[0]}",
             id, (unsigned long long)key, (unsigned long long)updated_at);
         if (un < 0 || (size_t)un >= sizeof(url) || pn < 0 || (size_t)pn >= sizeof(payload)) {
             weread_toc_free(&old_toc);
@@ -758,7 +814,8 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     if (err == ESP_OK) {
         js_iter_t ent;
         if (!js_obj_begin(raw_resp, entry_start, entry_end, &ent)) err = ESP_ERR_INVALID_RESPONSE;
-        bool has_key = false, has_clear = false, has_updated = false, has_ver = false, oom = false;
+        bool has_key = false, has_clear = false, has_updated = false, has_ver = false, has_book_ver = false, oom = false;
+        uint32_t nested_ver = 0;
         size_t ks = 0, ke = 0, vs = 0, ve = 0;
         while (err == ESP_OK && js_obj_next(&ent, &ks, &ke, &vs, &ve)) {
             if (!has_key && js_str_equals(raw_resp, ks, ke, "synckey", false, &oom)) {
@@ -782,11 +839,19 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
                 esp_err_t e = js_u32_slice(raw_resp, vs, ve, &version);
                 if (e == ESP_ERR_NO_MEM) err = e;
                 else if (e == ESP_OK) has_ver = true;
+            } else if (!has_book_ver && js_str_equals(raw_resp, ks, ke, "book", false, &oom)) {
+                esp_err_t e = extract_nested_book_version(raw_resp, vs, ve, &nested_ver, &has_book_ver);
+                if (e == ESP_ERR_NO_MEM) err = e;
             }
             if (oom) err = ESP_ERR_NO_MEM;
         }
-        if (err == ESP_OK && (!has_key || !has_clear || !has_updated || (has_removed && !removed_is_array))) {
+        if (err == ESP_OK && !has_clear) clear = (key == 0 ? 1u : 0u);
+        if (err == ESP_OK && (!has_key || !has_updated || (has_removed && !removed_is_array))) {
             err = ESP_ERR_INVALID_RESPONSE;
+        }
+        if (err == ESP_OK && !has_ver && has_book_ver) {
+            version = nested_ver;
+            has_ver = true;
         }
         if (err == ESP_OK && !has_ver) {
             weread_book_t book;
@@ -795,7 +860,19 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         }
     }
 
+    char *tar_buf = (err == ESP_OK) ? wr_alloc(512) : NULL;
+    if (err == ESP_OK && !tar_buf) err = ESP_ERR_NO_MEM;
+
     if (err == ESP_OK) {
+        if (!clear) {
+            cJSON *loaded_tars = NULL;
+            if (wr_read_json(tar_path, &loaded_tars) == ESP_OK && wr_owner_matches(loaded_tars) &&
+                cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(loaded_tars, "urls"))) {
+                tars = loaded_tars;
+            } else {
+                cJSON_Delete(loaded_tars);
+            }
+        }
         if (clear) weread_toc_free(&old_toc);
         size_t base_count = old_toc.count;
         if (base_count > 1u) qsort(old_toc.chapters, base_count, sizeof(*old_toc.chapters), compare_uid);
@@ -827,8 +904,26 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
         while (err == ESP_OK && js_arr_next(&up_it, &vs, &ve)) {
             if (raw_resp[vs] != '{') { err = ESP_ERR_INVALID_RESPONSE; break; }
             weread_chapter_info_t parsed;
-            err = parse_chapter_slice(raw_resp, vs, ve, &parsed);
+            err = parse_chapter_slice(raw_resp, vs, ve, &parsed, tar_buf, 512);
             if (err != ESP_OK) break;
+            if (tar_buf[0]) {
+                if (!tars) {
+                    tars = cJSON_CreateObject();
+                    if (!tars || !wr_set_owner(tars) || !cJSON_AddObjectToObject(tars, "urls")) {
+                        cJSON_Delete(tars); tars = NULL; err = ESP_ERR_NO_MEM; break;
+                    }
+                }
+                cJSON *urls = cJSON_GetObjectItemCaseSensitive(tars, "urls");
+                cJSON *val = cJSON_CreateString(tar_buf);
+                char ukey[24]; snprintf(ukey, sizeof(ukey), "%u", (unsigned)parsed.uid);
+                if (!val || !wr_set_copy(urls, ukey, val)) {
+                    cJSON_Delete(val); err = ESP_ERR_NO_MEM; break;
+                }
+                cJSON_Delete(val);
+            } else if (tars) {
+                char ukey[24]; snprintf(ukey, sizeof(ukey), "%u", (unsigned)parsed.uid);
+                cJSON_DeleteItemFromObjectCaseSensitive(cJSON_GetObjectItemCaseSensitive(tars, "urls"), ukey);
+            }
             if (parsed.update_time > updated_at) updated_at = parsed.update_time;
             weread_chapter_info_t *hit = base_count > 0u
                 ? bsearch(&parsed, merged.chapters, base_count, sizeof(*merged.chapters), compare_uid)
@@ -887,6 +982,10 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
                     uint32_t rem_uid = 0;
                     err = parse_removed_uid_slice(raw_resp, vs, ve, &rem_uid);
                     if (err != ESP_OK) break;
+                    if (tars) {
+                        char ukey[24]; snprintf(ukey, sizeof(ukey), "%u", (unsigned)rem_uid);
+                        cJSON_DeleteItemFromObjectCaseSensitive(cJSON_GetObjectItemCaseSensitive(tars, "urls"), ukey);
+                    }
                     weread_chapter_info_t key_item = { .uid = rem_uid };
                     const weread_chapter_info_t *hit = bsearch(&key_item, merged.chapters, merged.count,
                         sizeof(*merged.chapters), compare_uid);
@@ -917,6 +1016,7 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
             }
         }
     }
+    free(tar_buf);
     // 解析完成后立即释放 HTTP 缓冲，再排序和流式写盘。/ Free HTTP buffer immediately before sorting and streaming to disk.
     free(raw_resp);
     raw_resp = NULL;
@@ -939,6 +1039,17 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
             err = wr_write_stream(path, write_toc_stream, &wctx);
         }
     }
+    if (err == ESP_OK) {
+        tar_cache_clear();
+        cJSON *urls = tars ? cJSON_GetObjectItemCaseSensitive(tars, "urls") : NULL;
+        if (urls && urls->child) (void)wr_write_json(tar_path, tars);
+        else if (clear) {
+            unlink(tar_path);
+            char tar_prev[528];
+            if (snprintf(tar_prev, sizeof(tar_prev), "%s.previous", tar_path) < (int)sizeof(tar_prev)) unlink(tar_prev);
+        }
+    }
+    cJSON_Delete(tars);
     if (err == ESP_OK && out) {
         *out = merged;
         memset(&merged, 0, sizeof(merged));
@@ -946,6 +1057,40 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     weread_toc_free(&merged);
     weread_toc_free(&old_toc);
     return err;
+}
+
+bool weread_toc_chapter_tar(const char *book_id, uint32_t uid, char *out_url, size_t cap) { WR_GUARD;
+    if (!out_url || !cap || !wr_valid_id(book_id) || !uid) return false;
+    out_url[0] = 0;
+    const weread_auth_session_t *session = weread_auth_get_current_session();
+    const char *root = weread_auth_get_storage_root();
+    if (!session || !root) return false;
+    if (!s_tar_cache.valid || strcmp(s_tar_cache.book_id, book_id) ||
+        strcmp(s_tar_cache.vid, session->vid) || strcmp(s_tar_cache.root, root)) {
+        tar_cache_clear();
+        char tar_path[512];
+        if (wr_cache_path(book_id, "chapter_tars.json", tar_path, sizeof(tar_path)) != ESP_OK) return false;
+        cJSON *tars = NULL;
+        esp_err_t err = wr_read_json(tar_path, &tars);
+        if (err == ESP_ERR_NO_MEM) return false;
+        wr_copy(s_tar_cache.book_id, sizeof(s_tar_cache.book_id), book_id);
+        wr_copy(s_tar_cache.vid, sizeof(s_tar_cache.vid), session->vid);
+        wr_copy(s_tar_cache.root, sizeof(s_tar_cache.root), root);
+        s_tar_cache.valid = true;
+        if (err == ESP_OK && wr_owner_matches(tars)) {
+            s_tar_cache.tars = tars;
+            s_tar_cache.absent = false;
+        } else {
+            cJSON_Delete(tars);
+            s_tar_cache.tars = NULL;
+            s_tar_cache.absent = (err == ESP_ERR_NOT_FOUND);
+        }
+    }
+    if (s_tar_cache.absent || !s_tar_cache.tars) return false;
+    const cJSON *urls = cJSON_GetObjectItemCaseSensitive(s_tar_cache.tars, "urls");
+    char ukey[24]; snprintf(ukey, sizeof(ukey), "%u", (unsigned)uid);
+    const char *u = wr_string(urls, ukey);
+    return u && *u && wr_copy(out_url, cap, u);
 }
 
 esp_err_t weread_toc_sync(const char *id) { return sync_toc(id, 0, NULL); }

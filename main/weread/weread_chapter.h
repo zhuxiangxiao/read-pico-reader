@@ -13,9 +13,16 @@
 #define WEREAD_ERR_STORAGE 0x7906
 
 void weread_chapter_set_cancel(weread_cancel_fn fn, void *ctx);
+typedef bool (*weread_fg_yield_fn)(void *ctx, uint32_t uid);
+void weread_chapter_set_fg_yield(weread_fg_yield_fn fn, void *ctx);
+esp_err_t weread_chapter_manifest_path(const char *book_id, uint32_t uid, char *out, size_t cap);
+esp_err_t weread_chapter_legacy_manifest_path(const char *book_id, uint32_t uid, char *out, size_t cap);
+void weread_chapter_set_legacy_flat_absent(const char *book_id, bool absent);
 esp_err_t weread_chapter_download(const char *book_id, uint32_t uid);
 /// 调度用的账号/版本/正文/映射头一致性检查；实际打开仍深校验映射。/ Scheduling check for owner/version/body/map-header consistency; opening still validates every map point.
 bool weread_chapter_cached(const char *book_id,uint32_t uid);
+/// 无锁只读检查分桶 manifest 是否归属当前账号/版本并返回 root 相对目录。/ Lock-free read-only check for bucketed manifest owner/version and root leaf.
+bool weread_chapter_manifest_root_matches(const char *book_id, uint32_t uid, char *root_leaf, size_t cap);
 /// 自动补章预留最坏归档/展开/成品空间；已缓存章不受此门限影响。/ Reserve worst-case archive/extraction/body space for automatic prefetch; cached chapters remain readable.
 esp_err_t weread_chapter_prefetch_space(uint64_t *available);
 esp_err_t weread_chapter_download_ex(const char *book_id, uint32_t uid, bool preload);

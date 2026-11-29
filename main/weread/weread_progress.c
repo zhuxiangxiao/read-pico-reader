@@ -1,11 +1,11 @@
 /*
  * SPDX-FileCopyrightText: 2026 kiikoread
  * SPDX-License-Identifier: LicenseRef-Kiikoread-Personal-Study-1.0
- * 中文：进度写卡先于联网；Web 回退必须收到 succ=1，空对象不算成功。
- * English: Persist before networking; web fallback requires succ=1 and never accepts an empty object.
+ * 中文：进度写卡先于联网；全面使用 E-Ink 2.1.2 原生进度/阅读时长签名接口。
+ * English: Persist before networking; use E-Ink 2.1.2 signed native progress/readtime endpoints.
  */
 #if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
-#pragma GCC optimize ("Os")
+#pragma GCC optimize ("Oz")
 #endif
 #include "weread_progress.h"
 #include "weread_store.h"
@@ -21,8 +21,8 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <zlib.h>
-#if defined(ESP_PLATFORM)
 #include "esp_log.h"
+#if defined(ESP_PLATFORM)
 #include "nvs.h"
 #include "read_pico_sd.h"
 _Static_assert(WEREAD_MEDIA_ID_BYTES==READ_PICO_SD_MEDIA_ID_BYTES,"media identity ABI");
@@ -51,11 +51,18 @@ static bool identity_read(progress_identity_t *identity){
     identity->media_valid=weread_progress_capture_media(identity->media);
     return identity->media_valid||!rescue_enabled();
 }
+static WR_EXT_BSS struct {
+    uint32_t session;
+    char guest_token[64];
+    char config_token[128];
+} s_proto_tokens;
+
 static bool identity_matches(const progress_identity_t *identity){
     const weread_auth_session_t *s=weread_auth_get_current_session();
     const weread_client_identity_t *client=&identity->client;uint8_t media[WEREAD_MEDIA_ID_BYTES];
     return s&&!strcmp(client->root,weread_auth_get_storage_root())&&!strcmp(client->vid,s->vid)&&
-        !strcmp(client->token,s->access_token)&&!strcmp(client->refresh,s->refresh_token)&&!strcmp(client->device,s->device_id)&&
+        !strcmp(client->token,s->access_token)&&!strcmp(client->refresh,s->refresh_token)&&
+        !strcmp(client->device,s->device_id)&&!strcmp(client->install,s->install_id)&&
         (!identity->media_valid||(weread_progress_capture_media(media)&&!memcmp(identity->media,media,sizeof(media))));
 }
 static void baseline(weread_progress_t *p,const weread_progress_t *cloud) {
@@ -73,6 +80,9 @@ typedef struct {
 } rescue_record_t;
 _Static_assert(sizeof(rescue_record_t)<=1280,"bounded rescue record");
 static bool s_rescue_choice;
+#if defined(ESP_PLATFORM)
+static bool s_rescue_known_empty;
+#endif
 #if !defined(ESP_PLATFORM)
 static weread_progress_rescue_backend_t s_rescue_backend;
 void weread_progress_rescue_backend(const weread_progress_rescue_backend_t *backend){WR_GUARD;
@@ -127,12 +137,24 @@ static bool rescue_owner(const rescue_record_t *record,const uint8_t *card){
         !strcmp(record->root,weread_auth_get_storage_root())&&!strcmp(record->vid,session->vid)&&!strcmp(record->device,session->device_id);
 }
 static esp_err_t rescue_find(const char *id,const uint8_t *card,rescue_record_t *record,unsigned *slot){
+#if defined(ESP_PLATFORM)
+    if(s_rescue_known_empty)return ESP_ERR_NOT_FOUND;
+#endif
     esp_err_t failure=ESP_ERR_NOT_FOUND;
+    bool any_occupied=false;
     for(unsigned i=0;i<2;++i){
         esp_err_t err=rescue_read(i,record);
-        if(err==ESP_OK&&rescue_owner(record,card)&&(!id||!strcmp(record->id,id))){*slot=i;return ESP_OK;}
-        if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND)failure=err;
+        if(err==ESP_OK){
+            any_occupied=true;
+            if(rescue_owner(record,card)&&(!id||!strcmp(record->id,id))){*slot=i;return ESP_OK;}
+        }
+        if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND){any_occupied=true;failure=err;}
     }
+#if defined(ESP_PLATFORM)
+    if(!any_occupied&&failure==ESP_ERR_NOT_FOUND)s_rescue_known_empty=true;
+#else
+    (void)any_occupied;
+#endif
     return failure;
 }
 static bool rescue_enabled(void){
@@ -143,6 +165,9 @@ static bool rescue_enabled(void){
 #endif
 }
 static esp_err_t rescue_write(unsigned slot,rescue_record_t *record){
+#if defined(ESP_PLATFORM)
+    s_rescue_known_empty=false;
+#endif
     record->magic=0x57525231u;record->size=sizeof(*record);record->crc=rescue_crc(record);
     return rescue_io(slot,record,1);
 }
@@ -155,8 +180,10 @@ static bool progress_equal(const weread_progress_t *a,const weread_progress_t *b
         a->base_known==b->base_known&&a->sync_conflict==b->sync_conflict&&a->retry_after==b->retry_after&&
         a->retry_count==b->retry_count&&!strcmp(a->summary,b->summary);
 }
-static esp_err_t load_tf(const char *id,weread_progress_t *out);
-static esp_err_t save_tf(const char *id,const weread_progress_t *p);
+static esp_err_t load_tf_ex(const char *id,weread_progress_t *out,bool *primary_owned_out);
+static esp_err_t load_tf(const char *id,weread_progress_t *out){return load_tf_ex(id,out,NULL);}
+static esp_err_t save_tf_ex(const char *id,const weread_progress_t *p,bool owner_verified);
+static esp_err_t save_tf(const char *id,const weread_progress_t *p){return save_tf_ex(id,p,false);}
 
 
 static uint64_t number(const cJSON *o, const char *key) { uint64_t n = 0; wr_uint(o, key, &n); return n; }
@@ -169,8 +196,10 @@ static bool field(const cJSON *o, const char *key, uint32_t *out, bool required)
 static bool decode(const cJSON *o, weread_progress_t *p, bool unread) {
     memset(p, 0, sizeof(*p));
     if (!cJSON_IsObject(o) || !field(o, "chapterUid", &p->chapter_uid, !unread) ||
-        !field(o, "chapterIdx", &p->chapter_index, !unread || p->chapter_uid) || !field(o, "chapterOffset", &p->chapter_offset, false) ||
-        !field(o, "progress", &p->progress, !unread || p->chapter_uid) || p->progress > 100 ||
+        !field(o, "chapterIdx", &p->chapter_index, !unread || p->chapter_uid) || !field(o, "chapterOffset", &p->chapter_offset, false)) return false;
+    bool has_prog = cJSON_HasObjectItem(o, "progress");
+    const char *prog_key = has_prog ? "progress" : "currentProgress";
+    if (!field(o, prog_key, &p->progress, !unread || p->chapter_uid) || p->progress > 100 ||
         !field(o, "readingTime", &p->reading_time, false) || !field(o, "bookVersion", &p->book_version, false)) return false;
     if (!p->chapter_uid && (!unread || p->chapter_index || p->chapter_offset || p->progress)) return false;
     p->updated_at = number(o, "updateTime");
@@ -214,10 +243,16 @@ static cJSON *encode(const weread_progress_t *p) {
         !cJSON_AddStringToObject(o, "summary", p->summary)) { cJSON_Delete(o); return NULL; }
     return o;
 }
-static esp_err_t owner_path(const char *id,const char *vid,char out[512]){
+static esp_err_t progress_path(const char *id, bool legacy, char out[512]) {
+    return wr_cache_path(id, legacy ? "progress.json" : "P/progress.json", out, 512);
+}
+static esp_err_t owner_path_ex(const char *id,const char *vid,bool legacy,char out[512]){
     if(!wr_valid_id(vid)||strlen(vid)>=WEREAD_VID_MAX_LEN)return ESP_ERR_INVALID_RESPONSE;
-    char leaf[64];snprintf(leaf,sizeof(leaf),"progress.json.%s",vid);
+    char leaf[64];snprintf(leaf,sizeof(leaf),legacy?"progress.json.%s":"P/progress.json.%s",vid);
     return wr_cache_path(id,leaf,out,512);
+}
+static esp_err_t owner_path(const char *id,const char *vid,char out[512]){
+    return owner_path_ex(id,vid,false,out);
 }
 typedef struct {
     weread_progress_t record;
@@ -237,13 +272,20 @@ typedef struct {
 } rescue_store_work_t;
 // 共享同一书号的账号切换不能覆盖另一账号的待报位置。/ Switching accounts on the same book must retain the previous owner's pending position.
 static esp_err_t retain_foreign_owner(const char *id,const char *path){
-    cJSON *old=NULL;esp_err_t err=wr_read_json_primary(path,&old);
-    if(err==ESP_ERR_NOT_FOUND)err=wr_read_json(path,&old);
+    cJSON *old=NULL;const char *probe_path=path;
+    esp_err_t err=wr_read_json_primary(probe_path,&old);
+    if(err==ESP_ERR_NOT_FOUND)err=wr_read_json(probe_path,&old);
+    char legacy_path[512]="";
+    if(err==ESP_ERR_NOT_FOUND&&progress_path(id,true,legacy_path)==ESP_OK&&strcmp(legacy_path,path)){
+        probe_path=legacy_path;
+        err=wr_read_json_primary(probe_path,&old);
+        if(err==ESP_ERR_NOT_FOUND)err=wr_read_json(probe_path,&old);
+    }
     if(err==ESP_ERR_NOT_FOUND)return ESP_OK;
     if(err==ESP_ERR_NO_MEM)return err;
     if(err!=ESP_OK){
         cJSON *backup=NULL;
-        if(wr_read_json(path,&backup)==ESP_OK){
+        if(wr_read_json(probe_path,&backup)==ESP_OK){
             foreign_owner_work_t *w __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*w));
             const char *saved_id=wr_string(backup,"bookId");
             if(!w)err=ESP_ERR_NO_MEM;
@@ -263,12 +305,15 @@ static esp_err_t retain_foreign_owner(const char *id,const char *path){
     }
     cJSON_Delete(old);return err;
 }
-static esp_err_t save_tf(const char *id, const weread_progress_t *p) {
+static esp_err_t save_tf_ex(const char *id, const weread_progress_t *p, bool owner_verified) {
     char *path __attribute__((cleanup(wr_release))) = wr_alloc(512);
     if (!path) return ESP_ERR_NO_MEM;
-    esp_err_t err = wr_cache_path(id, "progress.json", path, 512);
+    esp_err_t err = progress_path(id, false, path);
     if (err != ESP_OK) return err;
-    err=retain_foreign_owner(id,path);if(err!=ESP_OK)return err;
+    if (!owner_verified) {
+        err = retain_foreign_owner(id, path);
+        if (err != ESP_OK) return err;
+    }
     cJSON *o = encode(p);
     cJSON *sync=o?cJSON_AddObjectToObject(o,"sync"):NULL;
     if (!sync || !cJSON_AddNumberToObject(sync,"revision",p->revision)||
@@ -282,40 +327,42 @@ static esp_err_t save_tf(const char *id, const weread_progress_t *p) {
     if(err==ESP_OK&&p->dirty&&p->position_pending){s_outbox.next_scan=0;wr_copy(s_outbox.hint,sizeof(s_outbox.hint),id);}
     return err;
 }
-static esp_err_t save(const char *id,const weread_progress_t *p){
+static esp_err_t save_ex(const char *id,const weread_progress_t *p,bool rescue_absent,bool owner_verified){
     uint8_t card[WEREAD_MEDIA_ID_BYTES];
-    if(!rescue_enabled())return save_tf(id,p);
+    if(!rescue_enabled()||rescue_absent)return save_tf_ex(id,p,owner_verified);
     if(!media_id(card))return ESP_ERR_INVALID_STATE;
     rescue_save_work_t *w __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*w));
     if(!w)return ESP_ERR_NO_MEM;
     unsigned slot;esp_err_t err=rescue_find(id,card,&w->record,&slot);
-    if(err==ESP_ERR_NOT_FOUND)return save_tf(id,p);
+    if(err==ESP_ERR_NOT_FOUND)return save_tf_ex(id,p,owner_verified);
     if(err!=ESP_OK)return err;
-    err=load_tf(id,&w->current);
+    err=load_tf_ex(id,&w->current,&owner_verified);
     bool safe=err==ESP_ERR_NOT_FOUND||(err==ESP_OK&&(progress_equal(&w->current,&w->record.expected)||progress_equal(&w->current,&w->record.desired)));
     if(err==ESP_OK&&safe)w->record.expected=w->current;
     w->record.desired=*p;
     err=rescue_write(slot,&w->record);if(err!=ESP_OK)return err;
     if(safe||s_rescue_choice){
-        err=save_tf(id,&w->record.desired);
+        err=save_tf_ex(id,&w->record.desired,owner_verified);
         // 删除失败时已落卡和NVS内容相同，继续保留应急槽，下次幂等恢复。/ An erase failure retains an identical durable rescue copy for idempotent recovery.
         if(err==ESP_OK)(void)rescue_io(slot,NULL,2);
     }
     return ESP_OK;
 }
+static esp_err_t save(const char *id,const weread_progress_t *p){return save_ex(id,p,false,false);}
 static esp_err_t recover_owned(const char *path,const char *id,weread_progress_t *out,bool archive){
     cJSON *o=NULL;esp_err_t err=(archive?wr_read_json:wr_read_json_primary)(path,&o);
     const char *saved_id=wr_string(o,"bookId");
     if(err==ESP_OK&&(!wr_owner_matches(o)||!saved_id||strcmp(saved_id,id)||!decode(o,out,false)))err=ESP_ERR_INVALID_RESPONSE;
     cJSON_Delete(o);return err;
 }
-static esp_err_t load_tf(const char *id, weread_progress_t *out) { WR_GUARD;
+static esp_err_t load_tf_location(const char *id, bool legacy, weread_progress_t *out, bool *primary_owned_out) {
+    if (primary_owned_out) *primary_owned_out = false;
     if (!out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     load_tf_work_t *w __attribute__((cleanup(wr_release))) = wr_alloc(sizeof(*w));
     if (!w) return ESP_ERR_NO_MEM;
     cJSON *o = NULL;
-    esp_err_t err = wr_cache_path(id, "progress.json", w->path, sizeof(w->path));
+    esp_err_t err = progress_path(id, legacy, w->path);
     if(err!=ESP_OK)return err;
     err=wr_read_json_primary(w->path,&o);
     const char *saved_id = wr_string(o, "bookId");
@@ -324,6 +371,7 @@ static esp_err_t load_tf(const char *id, weread_progress_t *out) { WR_GUARD;
         wr_valid_id(vid)&&strlen(vid)<WEREAD_VID_MAX_LEN&&decode(o,&w->foreign,false);
     bool allow_archive=err==ESP_ERR_NOT_FOUND||foreign_valid;
     if (err == ESP_OK && (!wr_owner_matches(o) || !saved_id || strcmp(saved_id, id) || !decode(o, out, false))) err = ESP_ERR_INVALID_RESPONSE;
+    else if (err == ESP_OK && primary_owned_out) *primary_owned_out = true;
     cJSON_Delete(o);
     // 临时IO或OOM不能用旧副本冒充当前事务。/ Transient I/O and OOM must not turn a stale backup into the current transaction.
     if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND&&err!=ESP_ERR_INVALID_RESPONSE&&err!=ESP_ERR_INVALID_SIZE){memset(out,0,sizeof(*out));return err;}
@@ -333,15 +381,24 @@ static esp_err_t load_tf(const char *id, weread_progress_t *out) { WR_GUARD;
         bool archive=pass? !foreign_valid:foreign_valid;
         if(archive){
             const weread_auth_session_t *session=weread_auth_get_current_session();
-            if(!allow_archive||!session||owner_path(id,session->vid,w->recovery)!=ESP_OK)continue;
+            if(!allow_archive||!session||owner_path_ex(id,session->vid,legacy,w->recovery)!=ESP_OK)continue;
         }else{
             int length=snprintf(w->recovery,sizeof(w->recovery),"%s.previous",w->path);
             if(length<0||(size_t)length>=sizeof(w->recovery))continue;
         }
         esp_err_t recovered=recover_owned(w->recovery,id,out,archive);
         if(recovered==ESP_OK||recovered==ESP_ERR_NO_MEM){if(recovered!=ESP_OK)memset(out,0,sizeof(*out));return recovered;}
+        if(archive&&!legacy&&owner_path_ex(id,weread_auth_get_current_session()->vid,true,w->recovery)==ESP_OK){
+            recovered=recover_owned(w->recovery,id,out,true);
+            if(recovered==ESP_OK||recovered==ESP_ERR_NO_MEM){if(recovered!=ESP_OK)memset(out,0,sizeof(*out));return recovered;}
+        }
     }
     if(err!=ESP_OK)memset(out,0,sizeof(*out));
+    return err;
+}
+static esp_err_t load_tf_ex(const char *id, weread_progress_t *out, bool *primary_owned_out) { WR_GUARD;
+    esp_err_t err = load_tf_location(id, false, out, primary_owned_out);
+    if (err == ESP_ERR_NOT_FOUND) err = load_tf_location(id, true, out, NULL);
     return err;
 }
 esp_err_t weread_progress_load(const char *id,weread_progress_t *out){WR_GUARD;
@@ -377,108 +434,94 @@ static int error_code(const cJSON *r) {
     if (!v) v = cJSON_GetObjectItem(r, "ret");
     return cJSON_IsNumber(v) ? v->valueint : 0;
 }
-static const char *web_base(void) {
-#if !defined(ESP_PLATFORM)
-    const char *base = getenv("WEREAD_WEB_BASE");
-    if (base && *base) return base;
-#endif
-    return "https://weread.qq.com";
-}
 static esp_err_t request_mode(const char *url, const char *body, cJSON **out, int *status, progress_identity_t *identity) {
     char *text = NULL; size_t len = 0; *out = NULL;
-    if(identity){WR_GUARD;if(!identity_matches(identity)){*status=0;return ESP_ERR_INVALID_STATE;}}
-    const char *headers=body?"Content-Type: application/json\r\n":NULL;
-    bool skip_renew=(strstr(url,"/book/getProgress")!=NULL&&!strstr(url,"/web/book/getProgress"))||
-        (strstr(url,"/book/read")!=NULL&&!strstr(url,"/web/book/read"));
-    esp_err_t err=identity?(skip_renew?weread_client_request_bound(url,body?"POST":"GET",headers,body,&text,&len,status,&identity->client):
-        weread_client_request_bound_renew(url,body?"POST":"GET",headers,body,&text,&len,status,&identity->client)):
-        weread_client_request(url,body?"POST":"GET",headers,body,&text,&len,status);
-    if(identity){WR_GUARD;if(!identity_matches(identity)){free(text);*status=0;return ESP_ERR_INVALID_STATE;}}
-    if (text && len && len <= 65536) { WR_GUARD; *out = wr_parse_json(text,len+1); }
+    if (identity) { WR_GUARD; if (!identity_matches(identity)) { *status = 0; return ESP_ERR_INVALID_STATE; } }
+    const char *headers = body ? "Content-Type: application/json\r\n" : NULL;
+    esp_err_t err = identity
+        ? weread_client_request_bound_renew(url, body ? "POST" : "GET", headers, body, &text, &len, status, &identity->client)
+        : weread_client_request(url, body ? "POST" : "GET", headers, body, &text, &len, status);
+    if (identity) { WR_GUARD; if (!identity_matches(identity)) { free(text); *status = 0; return ESP_ERR_INVALID_STATE; } }
+    if (text && len && len <= 262144u) { WR_GUARD; *out = wr_parse_json(text, len + 1); }
     free(text);
-    if(err==ESP_OK && !*out && wr_memory_failed())err=ESP_ERR_NO_MEM;
-    if (err == ESP_OK && (*status != 200 || !cJSON_IsObject(*out) || error_code(*out))) err = ESP_ERR_INVALID_RESPONSE;
+    if (err == ESP_OK && !*out && wr_memory_failed()) err = ESP_ERR_NO_MEM;
+    if (err == ESP_OK && (*status != 200 || !cJSON_IsObject(*out) || error_code(*out))) {
+        int ec = *out ? error_code(*out) : 0;
+        err = (*status == 429 || ec == WEREAD_ERR_CODE_RATE_LIMIT_1 || ec == WEREAD_ERR_CODE_RATE_LIMIT_2)
+                  ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_RESPONSE;
+    }
     return err;
 }
-static bool fallback(const cJSON *r, int status) { return status == 401 || error_code(r) == -2012; }
-static esp_err_t fetch_progress(const char *id,weread_progress_t *cloud,uint32_t *version,uint32_t *last, progress_identity_t *identity, bool allow_unread){
-    memset(cloud,0,sizeof(*cloud));
-    // 原生syncbook同时返回完整进度，避免不兼容getProgress引发续期/重放/Web链。
-    // Native syncbook supplies complete positions without the unsupported getProgress renewal/replay/web chain.
-    char body[128], url[768];
-    snprintf(body,sizeof(body),"{\"bookIds\":[\"%s\"],\"albumIds\":[]}",id);
-    snprintf(url,sizeof(url),"%s/shelf/syncbook",weread_client_get_base_url());
-    int status = 0; cJSON *r = NULL;
-    esp_err_t err = request_mode(url,body,&r,&status,identity);
-    if(err!=ESP_OK && (!status || err==ESP_ERR_NO_MEM)){cJSON_Delete(r);return err;}
-    const cJSON *book = NULL;uint32_t fresh_version=0,last_index=0;
-    bool unread_syncbook = false, has_detail = false;
-    if(err==ESP_OK){
-        const cJSON *detail=NULL,*entry;
-        cJSON_ArrayForEach(entry,cJSON_GetObjectItemCaseSensitive(r,"books")){
-            const char *saved_id=wr_string(entry,"bookId");
-            if(saved_id&&!strcmp(saved_id,id)){if(detail){cJSON_Delete(r);return ESP_ERR_INVALID_RESPONSE;}detail=entry;}
-        }
-        has_detail = (detail != NULL);
-        if(detail&&!field(detail,"bookVersion",&fresh_version,false)){cJSON_Delete(r);return ESP_ERR_INVALID_RESPONSE;}
-        if(detail&&!field(detail,"lastChapterIdx",&last_index,false))last_index=0;
-        const cJSON *positions=cJSON_GetObjectItemCaseSensitive(r,"bookProgress"),*p;
-        if(cJSON_IsArray(positions))cJSON_ArrayForEach(p,positions){
-            const char *saved_id=wr_string(p,"bookId");
-            if(saved_id&&!strcmp(saved_id,id)){if(book){cJSON_Delete(r);return ESP_ERR_INVALID_RESPONSE;}book=p;}
-        }
-        if(book){
-            bool has_all=true;
-            const char *required[]={"chapterUid","chapterIdx","chapterOffset","progress"};
-            for(unsigned i=0;i<sizeof(required)/sizeof(*required);++i)
-                if(!cJSON_GetObjectItemCaseSensitive(book,required[i]))has_all=false;
-            // 原生syncbook对未读书籍可只给chapterUid=0或空进度数组，避免回退不兼容的getProgress/Web链。
-            // Native syncbook may report unread books with chapterUid=0 or an empty bookProgress entry; avoid falling back to getProgress/web.
-            if(has_all){
-                if(!decode(book,cloud,true)){memset(cloud,0,sizeof(*cloud));book=NULL;}
-            }else if(allow_unread&&detail&&(!positions||cJSON_IsArray(positions))&&
-                     !cJSON_HasObjectItem(book,"chapterIdx")&&!cJSON_HasObjectItem(book,"chapterOffset")&&
-                     decode(book,cloud,true)&&!cloud->chapter_uid){
-                unread_syncbook=true;
-            }else{
-                memset(cloud,0,sizeof(*cloud));book=NULL;
-            }
-        }
-#if defined(ESP_PLATFORM)
-        else if(allow_unread&&detail&&(!positions||cJSON_IsArray(positions))){
-            unread_syncbook=true;
-        }
-#else
-        else if(allow_unread&&detail&&cJSON_IsArray(positions)){
-            unread_syncbook=true;
-        }
-#endif
+
+static bool progress_entry_is_unread(const cJSON *r, const cJSON *book_item, bool allow_empty_object) {
+    if (book_item && cJSON_IsNull(book_item)) return true;
+    const cJSON *obj = book_item ? book_item : r;
+    if (!cJSON_IsObject(obj)) return false;
+    if (!obj->child) return allow_empty_object;
+    const cJSON *cu = cJSON_GetObjectItemCaseSensitive(obj, "chapterUid");
+    if (cJSON_IsNumber(cu) && cu->valuedouble < 0) return true;
+    const cJSON *pr = cJSON_GetObjectItemCaseSensitive(obj, "progress");
+    const cJSON *cpr = cJSON_GetObjectItemCaseSensitive(obj, "currentProgress");
+    if (cJSON_IsNumber(cu) && cu->valuedouble == 0 &&
+        !cJSON_HasObjectItem(obj, "chapterIdx") && !cJSON_HasObjectItem(obj, "chapterOffset") &&
+        (!pr || (cJSON_IsNumber(pr) && pr->valuedouble == 0)) &&
+        (!cpr || (cJSON_IsNumber(cpr) && cpr->valuedouble == 0))) return true;
+    return false;
+}
+
+static esp_err_t fetch_progress(const char *id, weread_progress_t *cloud, uint32_t *version, uint32_t *last,
+    progress_identity_t *identity, bool allow_unread) {
+    memset(cloud, 0, sizeof(*cloud));
+    char enc_id[WEREAD_BOOK_ID_CAP * 3];
+    if (!weread_client_url_encode(id, enc_id, sizeof(enc_id))) return ESP_ERR_INVALID_SIZE;
+
+    // 1. 先查 /book/info?myzy=1 获取最新权威版本与末章索引。/ Fetch fresh book metadata from /book/info?myzy=1.
+    char url[768];
+    snprintf(url, sizeof(url), "%s/book/info?bookId=%s&myzy=1", weread_client_get_base_url(), enc_id);
+    int status = 0;
+    cJSON *r = NULL;
+    esp_err_t err = request_mode(url, NULL, &r, &status, identity);
+    uint32_t fresh_version = 0, last_index = 0;
+    if (err == ESP_OK) {
+        const cJSON *detail = cJSON_GetObjectItemCaseSensitive(r, "book");
+        if (!cJSON_IsObject(detail)) detail = r;
+        const char *ret_id = wr_string(detail, "bookId");
+        if (ret_id && strcmp(ret_id, id) != 0) err = ESP_ERR_INVALID_RESPONSE;
+        if (err == ESP_OK && !field(detail, "bookVersion", &fresh_version, false)) err = ESP_ERR_INVALID_RESPONSE;
+        if (err == ESP_OK && !fresh_version && !field(detail, "version", &fresh_version, false)) err = ESP_ERR_INVALID_RESPONSE;
+        if (err == ESP_OK && !field(detail, "lastChapterIdx", &last_index, false)) last_index = 0;
     }
-    if (!book && !unread_syncbook) {
-        cJSON_Delete(r); r = NULL;
-        snprintf(url, sizeof(url), "%s/book/getProgress?bookId=%s", weread_client_get_base_url(), id);
-        err = request_mode(url,NULL,&r,&status,identity);
-        if (fallback(r, status)) {
-            cJSON_Delete(r); r = NULL;
-            snprintf(url, sizeof(url), "%s/web/book/getProgress?bookId=%s", web_base(), id);
-            err = request_mode(url,NULL,&r,&status,identity);
-        }
+    cJSON_Delete(r);
+    r = NULL;
+    if (err != ESP_OK) return err;
+
+    // 2. 再拉取纯原生 E-Ink 云端进度 /book/getProgress。/ Fetch native E-Ink reading progress via /book/getProgress.
+    snprintf(url, sizeof(url), "%s/book/getProgress?bookId=%s", weread_client_get_base_url(), enc_id);
+    status = 0;
+    err = request_mode(url, NULL, &r, &status, identity);
+    if (err == ESP_OK) {
         const cJSON *explicit_book = cJSON_GetObjectItemCaseSensitive(r, "book");
-        book = explicit_book ? explicit_book : r;
-        const char *server_id=wr_string(r,"bookId"),*nested_id=wr_string(book,"bookId");
-        bool wrong_id=(cJSON_HasObjectItem(r,"bookId")&&(!server_id||strcmp(server_id,id)))||
-            (cJSON_HasObjectItem(book,"bookId")&&(!nested_id||strcmp(nested_id,id)));
-        bool empty_unread = allow_unread && has_detail && cJSON_IsObject(r) && !r->child;
-        if(!empty_unread && (!allow_unread || (identity && !cJSON_IsObject(explicit_book)))){
-            const char *required[]={"chapterUid","chapterIdx","chapterOffset","progress"};
-            for(size_t i=0;i<sizeof(required)/sizeof(*required);++i)if(!cJSON_HasObjectItem(book,required[i]))wrong_id=true;
+        if (!explicit_book) {
+            const cJSON *wrap = cJSON_GetObjectItemCaseSensitive(r, "data");
+            if (!cJSON_IsObject(wrap)) wrap = cJSON_GetObjectItemCaseSensitive(r, "result");
+            if (cJSON_IsObject(wrap)) explicit_book = cJSON_GetObjectItemCaseSensitive(wrap, "book");
         }
-        if(err==ESP_OK&&(wrong_id||error_code(book)||!decode(book,cloud,true)))err=ESP_ERR_INVALID_RESPONSE;
+        const cJSON *book = explicit_book ? explicit_book : r;
+        const char *server_id = wr_string(r, "bookId"), *nested_id = cJSON_IsObject(book) ? wr_string(book, "bookId") : NULL;
+        bool wrong_id = (cJSON_HasObjectItem(r, "bookId") && (!server_id || strcmp(server_id, id))) ||
+                        (cJSON_IsObject(book) && cJSON_HasObjectItem(book, "bookId") && (!nested_id || strcmp(nested_id, id)));
+        if (wrong_id) {
+            err = ESP_ERR_INVALID_RESPONSE;
+        } else if (progress_entry_is_unread(r, explicit_book, allow_unread)) {
+            memset(cloud, 0, sizeof(*cloud));
+        } else if (!cJSON_IsObject(book) || error_code(book) || !decode(book, cloud, allow_unread)) {
+            err = ESP_ERR_INVALID_RESPONSE;
+        }
     }
     cJSON_Delete(r);
     if (err != ESP_OK) return err;
-    if(version)*version=fresh_version;
-    if(last)*last=last_index;
+    if (version) *version = fresh_version;
+    if (last) *last = last_index;
     return ESP_OK;
 }
 bool weread_progress_ahead(const weread_progress_t *a, const weread_progress_t *b) {
@@ -632,35 +675,179 @@ esp_err_t weread_progress_note(const char *id, uint32_t uid, uint32_t index, uin
     weread_book_t book; if (weread_shelf_find(id, &book)) p.book_version = book.book_version;
     return save(id, &p);
 }
-static esp_err_t send_progress(const char *id,const weread_progress_t *p, progress_identity_t *identity){
-    esp_err_t err=ESP_OK;
-    cJSON *body=NULL,*r=NULL;char *text=NULL;
-    { WR_GUARD; body=encode(p);
-    if (!body || !cJSON_AddStringToObject(body, "bookId", id)) { cJSON_Delete(body); return ESP_ERR_NO_MEM; }
-    // 只发送协议字段，不把本地状态混入 API。/ Send protocol fields without local bookkeeping.
-    const char *keys[] = {"dirty", "pendingPages", "lastReportMs", "updateTime", "positionPending"};
-    for (size_t i = 0; i < 5; ++i) cJSON_DeleteItemFromObject(body, keys[i]);
-    text = cJSON_PrintUnformatted(body); cJSON_Delete(body); }
-    if (!text) return ESP_ERR_NO_MEM;
-    char url[768]; snprintf(url, sizeof(url), "%s/book/read", weread_client_get_base_url());
-    int status = 0; err = request_mode(url,text,&r,&status,identity); cJSON_free(text);
-    if (fallback(r, status)) {
-        cJSON_Delete(r); r = NULL;
-        char *signed_body __attribute__((cleanup(wr_release)))=wr_alloc(4096);
-        if(!signed_body)return ESP_ERR_NO_MEM;
-        if (!book_weread_build_web_read_body(id, p->chapter_uid, p->chapter_index, p->chapter_offset,
-            p->progress, p->summary, (int64_t)time(NULL), WEREAD_DEFAULT_USER_AGENT, signed_body, 4096)) return ESP_ERR_INVALID_SIZE;
-        snprintf(url, sizeof(url), "%s/web/book/read", web_base());
-        err = request_mode(url,signed_body,&r,&status,identity);
+static uint32_t next_report_nonce(void) {
+    static uint32_t s_seq = 1u;
+    s_seq = s_seq * 1103515245u + 12345u;
+    return (unsigned)((s_seq >> 16) % 1000u);
+}
+
+static esp_err_t ensure_guest_token(progress_identity_t *identity, char *out, size_t cap) {
+    uint32_t stamp = 0;
+    {
+        WR_GUARD;
+        stamp = session_stamp();
+        if (!stamp) return ESP_ERR_INVALID_STATE;
+        if (s_proto_tokens.session != stamp) {
+            memset(&s_proto_tokens, 0, sizeof(s_proto_tokens));
+            s_proto_tokens.session = stamp;
+        }
+        if (s_proto_tokens.guest_token[0]) {
+            return wr_copy(out, cap, s_proto_tokens.guest_token) ? ESP_OK : ESP_ERR_INVALID_SIZE;
+        }
     }
-    if (err == ESP_OK && number(r, "succ") != 1 && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "succ"))) err = ESP_ERR_INVALID_RESPONSE;
+    char url[512];
+    snprintf(url, sizeof(url), "%s/feature?synckey=0", weread_client_get_base_url());
+    int status = 0;
+    cJSON *r = NULL;
+    esp_err_t err = request_mode(url, NULL, &r, &status, identity);
+    const char *gt = WEREAD_EINK_DEFAULT_GUEST_TOKEN;
+    if (err == ESP_OK) {
+        const cJSON *feat = cJSON_GetObjectItemCaseSensitive(r, "feature");
+        const char *remote_gt = cJSON_IsObject(feat) ? wr_string(feat, "guest_token") : NULL;
+        if (remote_gt && *remote_gt && strlen(remote_gt) < sizeof(s_proto_tokens.guest_token)) {
+            gt = remote_gt;
+        }
+    } else if (err == ESP_ERR_INVALID_STATE || weread_client_cancelled()) {
+        cJSON_Delete(r);
+        return ESP_ERR_INVALID_STATE;
+    }
+    {
+        WR_GUARD;
+        if (session_stamp() == stamp) {
+            wr_copy(s_proto_tokens.guest_token, sizeof(s_proto_tokens.guest_token), gt);
+        }
+    }
+    bool ok = wr_copy(out, cap, gt);
+    cJSON_Delete(r);
+    return ok ? ESP_OK : ESP_ERR_INVALID_SIZE;
+}
+
+static esp_err_t ensure_config_token(progress_identity_t *identity, char *out, size_t cap) {
+    uint32_t stamp = 0;
+    {
+        WR_GUARD;
+        stamp = session_stamp();
+        if (!stamp) return ESP_ERR_INVALID_STATE;
+        if (s_proto_tokens.session != stamp) {
+            memset(&s_proto_tokens, 0, sizeof(s_proto_tokens));
+            s_proto_tokens.session = stamp;
+        }
+        if (s_proto_tokens.config_token[0]) {
+            return wr_copy(out, cap, s_proto_tokens.config_token) ? ESP_OK : ESP_ERR_INVALID_SIZE;
+        }
+    }
+    char url[512];
+    snprintf(url, sizeof(url), "%s/config?token=1", weread_client_get_base_url());
+    int status = 0;
+    cJSON *r = NULL;
+    esp_err_t err = request_mode(url, NULL, &r, &status, identity);
+    const char *tok = (err == ESP_OK) ? wr_string(r, "token") : NULL;
+    if (err == ESP_OK && (!tok || !*tok || strlen(tok) >= sizeof(s_proto_tokens.config_token))) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err == ESP_OK) {
+        WR_GUARD;
+        if (session_stamp() == stamp) {
+            wr_copy(s_proto_tokens.config_token, sizeof(s_proto_tokens.config_token), tok);
+        }
+        if (!wr_copy(out, cap, tok)) err = ESP_ERR_INVALID_SIZE;
+    }
+    cJSON_Delete(r);
+    return err;
+}
+
+static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, progress_identity_t *identity, bool time_only) {
+    char vid[WEREAD_VID_MAX_LEN] = "", dev_id[WEREAD_DEVICE_ID_MAX_LEN] = "", inst_id[WEREAD_DEVICE_ID_MAX_LEN] = "";
+    {
+        WR_GUARD;
+        if (identity) {
+            if (!identity_matches(identity)) return ESP_ERR_INVALID_STATE;
+            wr_copy(vid, sizeof(vid), identity->client.vid);
+            wr_copy(dev_id, sizeof(dev_id), identity->client.device);
+            wr_copy(inst_id, sizeof(inst_id), identity->client.install);
+        } else {
+            const weread_auth_session_t *s = weread_auth_get_current_session();
+            if (!s) return ESP_ERR_INVALID_STATE;
+            wr_copy(vid, sizeof(vid), s->vid);
+            wr_copy(dev_id, sizeof(dev_id), s->device_id);
+            wr_copy(inst_id, sizeof(inst_id), s->install_id);
+        }
+    }
+    if (!dev_id[0]) wr_copy(dev_id, sizeof(dev_id), weread_auth_get_device_id());
+    if (!inst_id[0]) wr_copy(inst_id, sizeof(inst_id), weread_auth_get_install_id());
+
+    char guest_tok[64] = "", config_tok[128] = "";
+    esp_err_t err = ensure_guest_token(identity, guest_tok, sizeof(guest_tok));
+    if (err != ESP_OK) return err;
+
+    int64_t now_sec = (int64_t)time(NULL);
+    if (now_sec < 1 || now_sec > 4102444800LL) now_sec = 1700000000LL;
+
+    bool want_batch = time_only || (p->retry_count > 0) ||
+                      (p->reading_time > 0 && p->updated_at >= 1700000000ULL && (uint64_t)now_sec > p->updated_at + 180ULL);
+    if (want_batch) {
+        err = ensure_config_token(identity, config_tok, sizeof(config_tok));
+        if (err != ESP_OK) {
+            if (time_only) return err;
+            want_batch = false; // Route 2 安全回退到已签名的 /book/read。/ Route 2 falls back to signed /book/read.
+        }
+    }
+
+    char *body_buf __attribute__((cleanup(wr_release))) = wr_alloc(3584u);
+    if (!body_buf) return ESP_ERR_NO_MEM;
+
+    book_weread_eink_report_t req = {
+        .vid = vid,
+        .device_id = dev_id,
+        .install_id = inst_id,
+        .book_id = id,
+        .book_version = p->book_version,
+        .chapter_uid = p->chapter_uid,
+        .chapter_idx = p->chapter_index,
+        .chapter_offset = p->chapter_offset,
+        .summary = p->summary,
+        .reading_time = p->reading_time,
+        .end_timestamp = (p->updated_at >= 1 && p->updated_at <= (uint64_t)now_sec) ? (int64_t)p->updated_at : now_sec,
+        .now_timestamp = now_sec,
+        .random_val = next_report_nonce(),
+        .outer_random = next_report_nonce(),
+        .guest_token = guest_tok,
+        .config_token = config_tok,
+        .time_zone = "+08:00",
+        .time_only = time_only,
+    };
+
+    bool built = want_batch
+        ? book_weread_build_eink_batch_body(&req, body_buf, 3584u)
+        : book_weread_build_eink_read_body(&req, body_buf, 3584u);
+    if (!built) return ESP_ERR_INVALID_SIZE;
+
+    char url[512];
+    snprintf(url, sizeof(url), "%s%s", weread_client_get_base_url(),
+             want_batch ? "/book/batchUploadProgress" : "/book/read");
+    cJSON *r = NULL;
+    int status = 0;
+    err = request_mode(url, body_buf, &r, &status, identity);
+    if (err == ESP_OK && number(r, "succ") != 1 && !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "succ"))) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
 #if defined(ESP_PLATFORM)
-    if (err != ESP_OK) ESP_LOGW("weread", "report fail id=%s uid=%u idx=%u off=%u p=%u st=%d err=%d",
-        id, (unsigned)p->chapter_uid, (unsigned)p->chapter_index,
-        (unsigned)p->chapter_offset, (unsigned)p->progress, status, (int)err);
+    if (err != ESP_OK) ESP_LOGW("weread", "report fail route=%s id=%s uid=%u idx=%u off=%u rt=%u st=%d err=%d",
+        want_batch ? (time_only ? "time" : "batch") : "read", id,
+        (unsigned)p->chapter_uid, (unsigned)p->chapter_index, (unsigned)p->chapter_offset,
+        (unsigned)p->reading_time, status, (int)err);
 #endif
     cJSON_Delete(r);
     return err;
+}
+
+static esp_err_t send_progress(const char *id, const weread_progress_t *p, progress_identity_t *identity) {
+    return send_eink_report(id, p, identity, false);
+}
+
+static esp_err_t send_time_only(const char *id, const weread_progress_t *p, progress_identity_t *identity) {
+    if (!p || !p->reading_time) return ESP_OK;
+    return send_eink_report(id, p, identity, true);
 }
 static esp_err_t report_saved(const char *id,weread_progress_t *saved,bool force,uint64_t now){
     if (!wr_valid_id(id)) return ESP_ERR_INVALID_ARG;
@@ -691,12 +878,16 @@ esp_err_t weread_progress_report(const char *id,bool force,uint64_t now){WR_GUAR
     weread_progress_t p;esp_err_t err=weread_progress_load(id,&p);
     return err==ESP_OK?report_saved(id,&p,force,now):err;
 }
-static esp_err_t store_sample(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted){WR_GUARD;
+static esp_err_t store_sample_core(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted,
+    const weread_progress_t *preloaded,esp_err_t preloaded_err,bool use_preloaded,bool rescue_absent,bool owner_verified){WR_GUARD;
     if(!sample||!noted||timestamp>9007199254740991ULL)return ESP_ERR_INVALID_ARG;
     *noted=false;
     weread_progress_t *p __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*p));
     if(!p)return ESP_ERR_NO_MEM;
-    esp_err_t err=weread_progress_load(id,p);if(err!=ESP_OK&&(!moved||err!=ESP_ERR_NOT_FOUND))return err;
+    esp_err_t err=ESP_OK;
+    if(use_preloaded){err=preloaded_err;if(err==ESP_OK&&preloaded)*p=*preloaded;else memset(p,0,sizeof(*p));}
+    else err=weread_progress_load(id,p);
+    if(err!=ESP_OK&&(!moved||err!=ESP_ERR_NOT_FOUND))return err;
     if(moved){
         if(!sample->chapter_uid||sample->progress>100||!memchr(sample->summary,0,sizeof(sample->summary)))return ESP_ERR_INVALID_ARG;
         p->chapter_uid=sample->chapter_uid;p->chapter_index=sample->chapter_index;p->chapter_offset=sample->chapter_offset;p->progress=sample->progress;
@@ -705,9 +896,12 @@ static esp_err_t store_sample(const char *id,weread_progress_t *sample,bool move
         p->pending_pages=sample->pending_pages>UINT32_MAX-p->pending_pages?UINT32_MAX:p->pending_pages+sample->pending_pages;
     }
     p->reading_time=sample->reading_time>UINT32_MAX-p->reading_time?UINT32_MAX:p->reading_time+sample->reading_time;
-    if(moved||sample->reading_time){p->updated_at=timestamp;p->dirty=true;p->revision=next_revision(p->revision);err=save(id,p);if(err!=ESP_OK)return err;}
+    if(moved||sample->reading_time){p->updated_at=timestamp;p->dirty=true;p->revision=next_revision(p->revision);err=save_ex(id,p,rescue_absent,owner_verified);if(err!=ESP_OK)return err;}
     *noted=true;*sample=*p;
     return ESP_OK;
+}
+static esp_err_t store_sample(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted){
+    return store_sample_core(id,sample,moved,bound,content_version,timestamp,noted,NULL,ESP_OK,false,false,false);
 }
 esp_err_t weread_progress_store(const char *id,weread_progress_t *sample,bool moved,uint64_t timestamp,bool *noted){
     return store_sample(id,sample,moved,false,0,timestamp,noted);
@@ -725,17 +919,26 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
     if(!nonzero||(present&&memcmp(card,captured,sizeof(card))))return ESP_ERR_INVALID_STATE;
     rescue_store_work_t *w __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*w));
     if(!w)return ESP_ERR_NO_MEM;
-    w->delta=*sample;esp_err_t loaded=weread_progress_load(id,&w->old);
-    esp_err_t err=present?store_sample(id,sample,moved,true,version,timestamp,noted):ESP_ERR_INVALID_STATE;
+    w->delta=*sample;
+    unsigned slot=0;esp_err_t found=rescue_find(id,captured,&w->record,&slot);
+    bool rescue_absent=found==ESP_ERR_NOT_FOUND;
+    bool primary_owned=false;
+    esp_err_t loaded=ESP_ERR_NOT_FOUND;
+    if(found==ESP_OK){w->old=w->record.desired;loaded=ESP_OK;}
+    else if(rescue_absent)loaded=load_tf_ex(id,&w->old,&primary_owned);
+    else loaded=found;
+    esp_err_t err=present
+        ?(rescue_absent
+            ?store_sample_core(id,sample,moved,true,version,timestamp,noted,&w->old,loaded,true,true,primary_owned)
+            :store_sample(id,sample,moved,true,version,timestamp,noted))
+        :ESP_ERR_INVALID_STATE;
     if(err==ESP_OK){
-        unsigned slot;if(rescue_find(id,captured,&w->record,&slot)==ESP_OK)*rescued=true;
+        if(!rescue_absent&&rescue_find(id,captured,&w->record,&slot)==ESP_OK)*rescued=true;
         return ESP_OK;
     }
     if(!rescue_enabled()||(!moved&&!w->delta.reading_time))return err;
-    unsigned slot;esp_err_t found=rescue_find(id,captured,&w->record,&slot);
-    if(found==ESP_OK)w->old=w->record.desired;
-    else{
-        if(found!=ESP_ERR_NOT_FOUND)return found;
+    if(found!=ESP_OK){
+        if(!rescue_absent)return found;
         if(loaded!=ESP_OK){if(!before||!before->chapter_uid)return err;w->old=*before;}
         bool empty=false;
         for(slot=0;slot<2;++slot)if(rescue_read(slot,&w->record)==ESP_ERR_NOT_FOUND){empty=true;break;}
@@ -774,6 +977,10 @@ void weread_progress_outbox_reset(void) { WR_GUARD;
     if(s_outbox.dir)closedir(s_outbox.dir);
     memset(&s_outbox,0,sizeof(s_outbox));
     memset(&s_observed,0,sizeof(s_observed));
+    memset(&s_proto_tokens,0,sizeof(s_proto_tokens));
+#if defined(ESP_PLATFORM)
+    s_rescue_known_empty=false;
+#endif
 }
 esp_err_t weread_progress_outbox_next(char *id,size_t cap,uint64_t now) { WR_GUARD;
     if(!id||cap<WEREAD_BOOK_ID_CAP)return ESP_ERR_INVALID_ARG;
@@ -863,13 +1070,18 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         return outbox_failure(id,&session,&sent,WEREAD_ERR_VERSION,now,out);
     if(version)cloud.book_version=version;
     bool resolved=false;
+    weread_progress_t time_snap={0};
+    bool send_same_time=false;
     { WR_GUARD;
         if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
         weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
         if(latest.revision!=sent.revision)return ESP_ERR_INVALID_STATE;
         if((!sent.base_known||!cloud_matches_base(&cloud,&sent))&&weread_progress_ahead(&cloud,&latest)){
-            // 云端严格领先：自动采用云端位置，不再锁定冲突状态。/ Cloud is strictly ahead: adopt cloud automatically without locking conflict.
+            // 云端严格领先：自动采用云端位置，不再锁定冲突状态；若本机有未报阅读时长，稍后走纯时长 Route 3 补报。
+            // Cloud is strictly ahead: adopt cloud position; flush any unsent local reading_time best-effort via time-only Route 3.
             uint32_t rev=next_revision(latest.revision);
+            time_snap=latest;
+            if(!time_snap.book_version)time_snap.book_version=version?version:cloud.book_version;
             baseline(&cloud,&cloud);if(version)cloud.base_version=version;
             latest=cloud;latest.reading_time=0;latest.pending_pages=0;
             latest.dirty=latest.position_pending=latest.sync_conflict=false;
@@ -891,11 +1103,29 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
                 err=save(id,&latest);if(err!=ESP_OK)return err;
                 *out=latest;
             }
+            send_same_time=cloud.chapter_uid&&cloud.chapter_uid==sent.chapter_uid&&
+                cloud.chapter_index==sent.chapter_index&&cloud.chapter_offset==sent.chapter_offset&&sent.reading_time>0;
         }
     }
-    if(resolved)return ESP_OK;
-    err=send_progress(id,&sent,&session);
-    if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
+    if(resolved){
+        if(time_snap.reading_time>0){
+            esp_err_t terr=send_time_only(id,&time_snap,&session);
+            if(terr!=ESP_OK){
+                ESP_LOGW("weread","time-only upload skipped on cloud ahead id=%s err=%d",id,(int)terr);
+            }
+        }
+        return ESP_OK;
+    }
+    if(send_same_time){
+        esp_err_t terr=send_time_only(id,&sent,&session);
+        if(terr==ESP_ERR_INVALID_STATE)return outbox_failure(id,&session,&sent,terr,now,out);
+        if(terr!=ESP_OK){
+            ESP_LOGW("weread","time-only upload skipped on equal pos id=%s err=%d",id,(int)terr);
+        }
+    }else{
+        err=send_progress(id,&sent,&session);
+        if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
+    }
     { WR_GUARD;
         if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
         weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
