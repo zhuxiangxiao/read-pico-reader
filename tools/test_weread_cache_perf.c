@@ -555,14 +555,20 @@ static void test_cached_bitmap_and_resumable_scan(void) {
     weread_reader_end(sim + 500);
     book_weread_close();
 
-    // Prefix bitmap (4/6) must still trigger a scan to reconcile cached suffix chapter 24 (5/6)
+    // Prefix bitmap (4/6) must load only once per cache generation and reconcile suffix chapter 24 without re-setting cleared bit 1
     open_and_begin("weread://perf_bit", sim + 520);
     weread_reader_cached_progress(&cached, &total);
     assert(cached == 4 && total == 6);
+    char ch21_man[512];
+    assert(weread_chapter_manifest_path("perf_bit", 21, ch21_man, sizeof(ch21_man)) == ESP_OK);
+    assert(!unlink(ch21_man));
+    assert(!weread_reader_cached("weread://perf_bit", 1));
+    weread_reader_cached_progress(&cached, &total);
+    assert(cached == 3 && total == 6);
     assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_bit", "scan"));
     drain_worker();
     weread_reader_cached_progress(&cached, &total);
-    assert(cached == 5 && total == 6);
+    assert(cached == 4 && total == 6);
     weread_reader_end(sim + 550);
     book_weread_close();
 

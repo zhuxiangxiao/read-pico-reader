@@ -114,6 +114,7 @@ static struct {
     size_t legacy_next_idx;
     uint16_t next_bucket;
     bool scanned;
+    bool bitmap_checked;
     bool legacy_done;
     bool legacy_absent;
 } s_book_cache;
@@ -984,6 +985,7 @@ static void book_cache_invalidate(const char *id) {
     s_book_cache.legacy_next_idx = 0;
     s_book_cache.next_bucket = 0;
     s_book_cache.scanned = false;
+    s_book_cache.bitmap_checked = false;
     s_book_cache.legacy_done = false;
     s_book_cache.legacy_absent = false;
     weread_chapter_set_legacy_flat_absent(NULL, false);
@@ -1007,6 +1009,13 @@ static uint32_t book_cache_uid_for(const char *id, size_t idx, size_t *total_out
     return book_weread_uid(idx);
 }
 static bool book_cache_try_load_bitmap(const char *id) {
+    {
+        WR_GUARD;
+        if (!id || strcmp(s_book_cache.id, id)) return false;
+        if (s_book_cache.scanned) return true;
+        if (s_book_cache.bitmap_checked) return false;
+        s_book_cache.bitmap_checked = true;
+    }
     char path[512];
     if (!id || wr_cache_path(id, "S/CACHED.BIN", path, sizeof(path)) != ESP_OK) return false;
     FILE *f = fopen(path, "rb");
