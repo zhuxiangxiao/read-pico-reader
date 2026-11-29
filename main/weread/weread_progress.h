@@ -10,9 +10,9 @@ typedef struct {
     uint32_t chapter_uid, chapter_index, chapter_offset, progress, reading_time, book_version;
     uint64_t updated_at, last_report_ms;
     unsigned pending_pages;
-    bool dirty, position_pending;
+    bool dirty, position_pending, time_pending;
     /// 云端基线及事务代次不属于协议上报字段。/ Cloud baseline and transaction revision are local-only.
-    uint32_t revision, base_uid, base_index, base_offset, base_version;
+    uint32_t revision, base_uid, base_index, base_offset, base_version, time_end_at;
     uint64_t retry_after;
     unsigned retry_count;
     bool base_known, sync_conflict;

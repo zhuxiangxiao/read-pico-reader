@@ -190,10 +190,21 @@ static bool progress_equal(const weread_progress_t *a,const weread_progress_t *b
     return a->chapter_uid==b->chapter_uid&&a->chapter_index==b->chapter_index&&a->chapter_offset==b->chapter_offset&&
         a->progress==b->progress&&a->book_version==b->book_version&&a->reading_time==b->reading_time&&
         a->updated_at==b->updated_at&&a->last_report_ms==b->last_report_ms&&a->pending_pages==b->pending_pages&&
-        a->dirty==b->dirty&&a->position_pending==b->position_pending&&a->revision==b->revision&&
-        a->base_uid==b->base_uid&&a->base_index==b->base_index&&a->base_offset==b->base_offset&&a->base_version==b->base_version&&
+        a->dirty==b->dirty&&a->position_pending==b->position_pending&&a->time_pending==b->time_pending&&
+        a->revision==b->revision&&a->base_uid==b->base_uid&&a->base_index==b->base_index&&
+        a->base_offset==b->base_offset&&a->base_version==b->base_version&&a->time_end_at==b->time_end_at&&
         a->base_known==b->base_known&&a->sync_conflict==b->sync_conflict&&a->retry_after==b->retry_after&&
         a->retry_count==b->retry_count&&!strcmp(a->summary,b->summary);
+}
+static bool outbox_work_pending(const weread_progress_t *p){
+    return p&&p->dirty&&(p->position_pending||(p->time_pending&&p->reading_time>0))&&!p->sync_conflict;
+}
+static uint32_t prev_disjoint_hour_end(int64_t end_ts,uint32_t sent_rt){
+    int64_t chunk_start=end_ts>(int64_t)sent_rt?(end_ts-(int64_t)sent_rt):1;
+    int64_t first_hour=chunk_start-(chunk_start%3600);
+    if(first_hour<1)first_hour=1;
+    if(first_hour>4102444800LL)first_hour=4102444800LL;
+    return (uint32_t)first_hour;
 }
 static esp_err_t load_tf_ex(const char *id,weread_progress_t *out,bool *primary_owned_out);
 static esp_err_t load_tf(const char *id,weread_progress_t *out){return load_tf_ex(id,out,NULL);}
@@ -226,6 +237,10 @@ static bool decode(const cJSON *o, weread_progress_t *p, bool unread) {
     const cJSON *pending=cJSON_GetObjectItemCaseSensitive(o,"positionPending");
     if(pending&&!cJSON_IsBool(pending))return false;
     p->position_pending=pending?cJSON_IsTrue(pending):p->dirty;
+    const cJSON *tpending=cJSON_GetObjectItemCaseSensitive(o,"timePending");
+    if(tpending&&!cJSON_IsBool(tpending))return false;
+    p->time_pending=tpending&&cJSON_IsTrue(tpending);
+    if(!field(o,"timeEndAt",&p->time_end_at,false))return false;
     const cJSON *sync=cJSON_GetObjectItemCaseSensitive(o,"sync");
     if(sync){
         if(!cJSON_IsObject(sync)||!field(sync,"revision",&p->revision,true)||
@@ -246,6 +261,8 @@ static cJSON *encode(const weread_progress_t *p) {
     cJSON *o = cJSON_CreateObject();
     if (!o) return NULL;
     if (!cJSON_AddBoolToObject(o,"positionPending",p->position_pending) ||
+        (p->time_pending && !cJSON_AddBoolToObject(o,"timePending",true)) ||
+        (p->time_end_at && !cJSON_AddNumberToObject(o,"timeEndAt",(double)p->time_end_at)) ||
         !cJSON_AddNumberToObject(o, "chapterUid", p->chapter_uid) ||
         !cJSON_AddNumberToObject(o, "chapterIdx", p->chapter_index) ||
         !cJSON_AddNumberToObject(o, "chapterOffset", p->chapter_offset) ||
@@ -340,7 +357,7 @@ static esp_err_t save_tf_ex(const char *id, const weread_progress_t *p, bool own
         !wr_set_owner(o) || !cJSON_AddStringToObject(o, "bookId", id)) err = ESP_ERR_NO_MEM;
     if (err == ESP_OK) err = wr_write_json(path, o);
     cJSON_Delete(o);
-    if(err==ESP_OK&&p->dirty&&p->position_pending){s_outbox.next_scan=0;wr_copy(s_outbox.hint,sizeof(s_outbox.hint),id);}
+    if(err==ESP_OK&&outbox_work_pending(p)){s_outbox.next_scan=0;wr_copy(s_outbox.hint,sizeof(s_outbox.hint),id);}
     return err;
 }
 static esp_err_t save_ex(const char *id,const weread_progress_t *p,bool rescue_absent,bool owner_verified){
@@ -619,14 +636,16 @@ esp_err_t weread_progress_sync_version(const char *id, weread_progress_t *local,
     if(fresh_version)s_observed.cloud.book_version=fresh_version;
     if (!have_local) {
         *local = *cloud; local->reading_time = 0; local->pending_pages = 0;
-        local->dirty = local->position_pending = local->sync_conflict = false;
+        local->dirty = local->position_pending = local->time_pending = local->sync_conflict = false;
+        local->time_end_at = 0;
         if (local->chapter_uid) err = save(id, local);
     } else if (weread_progress_ahead(cloud, local)) {
         // 云端进度严格领先：自动采用云端位置，取消二选一冲突弹窗。/ Cloud is strictly ahead: adopt cloud automatically without prompting.
         uint32_t rev = next_revision(local->revision);
         *local = *cloud;
         local->reading_time = 0; local->pending_pages = 0;
-        local->dirty = local->position_pending = local->sync_conflict = false;
+        local->dirty = local->position_pending = local->time_pending = local->sync_conflict = false;
+        local->time_end_at = 0;
         local->retry_after = 0; local->retry_count = 0; local->revision = rev;
         err = save(id, local);
     } else {
@@ -656,6 +675,7 @@ esp_err_t weread_progress_checkpoint(const char *id,const weread_progress_t *p){
        old->chapter_offset==p->chapter_offset&&old->progress==p->progress&&old->book_version==p->book_version&&
        old->reading_time==p->reading_time&&old->pending_pages==p->pending_pages&&old->updated_at==p->updated_at&&
        old->last_report_ms==p->last_report_ms&&old->dirty==p->dirty&&old->position_pending==p->position_pending&&
+       old->time_pending==p->time_pending&&old->time_end_at==p->time_end_at&&
        old->base_known==p->base_known&&old->base_uid==p->base_uid&&old->base_index==p->base_index&&old->base_offset==p->base_offset&&
        old->base_version==p->base_version&&old->sync_conflict==p->sync_conflict&&old->revision==p->revision&&
        old->retry_after==p->retry_after&&old->retry_count==p->retry_count&&!strcmp(old->summary,p->summary))return ESP_OK;
@@ -673,6 +693,7 @@ esp_err_t weread_progress_select(const char *id, const weread_progress_t *p, boo
     if(from_cloud){baseline(selected,p);if(p->base_known)selected->base_version=p->base_version;}
     else if(!strcmp(s_observed.id,id)&&s_observed.session==session_stamp())baseline(selected,&s_observed.cloud);
     selected->position_pending=!from_cloud;
+    selected->time_pending=false;selected->time_end_at=0;
     if (from_cloud) selected->pending_pages = selected->reading_time = 0;
     s_rescue_choice=true;
     esp_err_t err=weread_progress_checkpoint(id,selected);
@@ -682,7 +703,7 @@ esp_err_t weread_progress_note_time(const char *id,uint32_t seconds,uint64_t tim
     if(timestamp>9007199254740991ULL)return ESP_ERR_INVALID_ARG;
     weread_progress_t p;esp_err_t err=weread_progress_load(id,&p);if(err!=ESP_OK)return err;
     p.reading_time=seconds>UINT32_MAX-p.reading_time?UINT32_MAX:p.reading_time+seconds;
-    if(seconds){p.dirty=true;p.updated_at=timestamp;p.revision=next_revision(p.revision);}
+    if(seconds){p.dirty=true;p.updated_at=timestamp;p.time_end_at=0;p.revision=next_revision(p.revision);}
     return save(id,&p);
 }
 esp_err_t weread_progress_note(const char *id, uint32_t uid, uint32_t index, uint32_t offset,
@@ -692,7 +713,7 @@ esp_err_t weread_progress_note(const char *id, uint32_t uid, uint32_t index, uin
     p.chapter_uid = uid; p.chapter_index = index; p.chapter_offset = offset; p.progress = percent;
     p.reading_time = seconds > UINT32_MAX - p.reading_time ? UINT32_MAX : p.reading_time + seconds;
     p.pending_pages = pages > UINT32_MAX - p.pending_pages ? UINT32_MAX : p.pending_pages + pages;
-    p.updated_at = timestamp; p.dirty = p.position_pending = true;p.revision=next_revision(p.revision);
+    p.updated_at = timestamp; p.dirty = p.position_pending = true;p.time_pending = false; p.time_end_at = 0;p.revision=next_revision(p.revision);
     wr_display_copy(p.summary, sizeof(p.summary), summary ? summary : "");
     weread_book_t book; if (weread_shelf_find(id, &book)) p.book_version = book.book_version;
     return save(id, &p);
@@ -778,7 +799,7 @@ static esp_err_t ensure_config_token(progress_identity_t *identity, char *out, s
     return err;
 }
 
-static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, progress_identity_t *identity, bool time_only) {
+static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, progress_identity_t *identity, bool time_only, int64_t *out_end_ts) {
     char vid[WEREAD_VID_MAX_LEN] = "", dev_id[WEREAD_DEVICE_ID_MAX_LEN] = "", inst_id[WEREAD_DEVICE_ID_MAX_LEN] = "";
     {
         WR_GUARD;
@@ -818,6 +839,10 @@ static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, pr
     char *body_buf __attribute__((cleanup(wr_release))) = wr_alloc(3584u);
     if (!body_buf) return ESP_ERR_NO_MEM;
 
+    uint64_t raw_end = p->time_end_at ? (uint64_t)p->time_end_at : p->updated_at;
+    int64_t end_ts = (raw_end >= 1ULL && raw_end <= (uint64_t)now_sec) ? (int64_t)raw_end : now_sec;
+    if (out_end_ts) *out_end_ts = end_ts;
+
     book_weread_eink_report_t req = {
         .vid = vid,
         .device_id = dev_id,
@@ -829,7 +854,7 @@ static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, pr
         .chapter_offset = p->chapter_offset,
         .summary = p->summary,
         .reading_time = p->reading_time,
-        .end_timestamp = (p->updated_at >= 1 && p->updated_at <= (uint64_t)now_sec) ? (int64_t)p->updated_at : now_sec,
+        .end_timestamp = end_ts,
         .now_timestamp = now_sec,
         .random_val = next_report_nonce(),
         .outer_random = next_report_nonce(),
@@ -863,13 +888,13 @@ static esp_err_t send_eink_report(const char *id, const weread_progress_t *p, pr
     return err;
 }
 
-static esp_err_t send_progress(const char *id, const weread_progress_t *p, progress_identity_t *identity) {
-    return send_eink_report(id, p, identity, false);
+static esp_err_t send_progress(const char *id, const weread_progress_t *p, progress_identity_t *identity, int64_t *out_end_ts) {
+    return send_eink_report(id, p, identity, false, out_end_ts);
 }
 
-static esp_err_t send_time_only(const char *id, const weread_progress_t *p, progress_identity_t *identity) {
+static esp_err_t send_time_only(const char *id, const weread_progress_t *p, progress_identity_t *identity, int64_t *out_end_ts) {
     if (!p || !p->reading_time) return ESP_OK;
-    return send_eink_report(id, p, identity, true);
+    return send_eink_report(id, p, identity, true, out_end_ts);
 }
 static esp_err_t report_saved(const char *id,weread_progress_t *saved,bool force,uint64_t now){
     if (!wr_valid_id(id)) return ESP_ERR_INVALID_ARG;
@@ -886,14 +911,14 @@ static esp_err_t report_saved(const char *id,weread_progress_t *saved,bool force
     if (!p.dirty || !p.position_pending) return ESP_OK;
     if (!force && !strcmp(id, s_retry_id) && now >= s_retry_started && now < s_retry_at) return ESP_ERR_TIMEOUT;
     if (!force && p.pending_pages < 10 && now >= p.last_report_ms && now - p.last_report_ms < 60000) return ESP_OK;
-    err=send_progress(id,&p,NULL);
+    err=send_progress(id,&p,NULL,NULL);
     if (err != ESP_OK) {
         wr_copy(s_retry_id, sizeof(s_retry_id), id); s_retry_started = now;
         s_retry_at = now > UINT64_MAX - 15000 ? UINT64_MAX : now + 15000;
         return err;
     }
     s_retry_id[0] = 0;
-    p.dirty = p.position_pending = false; p.reading_time = 0; p.pending_pages = 0; p.last_report_ms = now;baseline(&p,&p);
+    p.dirty = p.position_pending = p.time_pending = false; p.reading_time = 0; p.pending_pages = 0; p.time_end_at = 0; p.last_report_ms = now;baseline(&p,&p);
     err=save(id, &p);if(err==ESP_OK)*saved=p;return err;
 }
 esp_err_t weread_progress_report(const char *id,bool force,uint64_t now){WR_GUARD;
@@ -913,9 +938,11 @@ static esp_err_t store_sample_core(const char *id,weread_progress_t *sample,bool
     if(moved){
         if(!sample->chapter_uid||sample->progress>100||!memchr(sample->summary,0,sizeof(sample->summary)))return ESP_ERR_INVALID_ARG;
         p->chapter_uid=sample->chapter_uid;p->chapter_index=sample->chapter_index;p->chapter_offset=sample->chapter_offset;p->progress=sample->progress;
-        wr_display_copy(p->summary,sizeof(p->summary),sample->summary);p->position_pending=true;
+        wr_display_copy(p->summary,sizeof(p->summary),sample->summary);p->position_pending=true;p->time_pending=false;p->time_end_at=0;
         uint32_t version=bound?content_version:weread_shelf_book_version(id);if(bound||version)p->book_version=version;
         p->pending_pages=sample->pending_pages>UINT32_MAX-p->pending_pages?UINT32_MAX:p->pending_pages+sample->pending_pages;
+    } else if (sample->reading_time) {
+        p->time_end_at = 0;
     }
     p->reading_time=sample->reading_time>UINT32_MAX-p->reading_time?UINT32_MAX:p->reading_time+sample->reading_time;
     if(moved||sample->reading_time){p->updated_at=timestamp;p->dirty=true;p->revision=next_revision(p->revision);err=save_ex(id,p,rescue_absent,owner_verified);if(err!=ESP_OK)return err;}
@@ -975,8 +1002,10 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
     if(moved){
         if(!w->delta.chapter_uid||w->delta.progress>100||!memchr(w->delta.summary,0,sizeof(w->delta.summary)))return ESP_ERR_INVALID_ARG;
         w->next.chapter_uid=w->delta.chapter_uid;w->next.chapter_index=w->delta.chapter_index;w->next.chapter_offset=w->delta.chapter_offset;w->next.progress=w->delta.progress;
-        w->next.book_version=version;w->next.position_pending=true;wr_display_copy(w->next.summary,sizeof(w->next.summary),w->delta.summary);
+        w->next.book_version=version;w->next.position_pending=true;w->next.time_pending=false;w->next.time_end_at=0;wr_display_copy(w->next.summary,sizeof(w->next.summary),w->delta.summary);
         w->next.pending_pages=w->delta.pending_pages>UINT32_MAX-w->next.pending_pages?UINT32_MAX:w->next.pending_pages+w->delta.pending_pages;
+    } else if (w->delta.reading_time) {
+        w->next.time_end_at = 0;
     }
     w->next.reading_time=w->delta.reading_time>UINT32_MAX-w->next.reading_time?UINT32_MAX:w->next.reading_time+w->delta.reading_time;
     w->next.updated_at=timestamp;w->next.dirty=true;w->next.revision=next_revision(w->next.revision);w->record.desired=w->next;
@@ -996,7 +1025,7 @@ esp_err_t weread_progress_update(const char *id,weread_progress_t *sample,bool m
 weread_progress_state_t weread_progress_state(const weread_progress_t *p) {
     if(!p)return WR_PROGRESS_LOCAL;
     if(p->sync_conflict)return WR_PROGRESS_CONFLICT;
-    if(p->dirty&&p->position_pending)return WR_PROGRESS_PENDING;
+    if(outbox_work_pending(p))return WR_PROGRESS_PENDING;
     return p->last_report_ms?WR_PROGRESS_SYNCED:WR_PROGRESS_LOCAL;
 }
 void weread_progress_outbox_reset(void) { WR_GUARD;
@@ -1029,7 +1058,7 @@ esp_err_t weread_progress_outbox_next(char *id,size_t cap,uint64_t now) { WR_GUA
     }
     if(s_outbox.hint[0]){
         weread_progress_t pending;
-        if(weread_progress_load(s_outbox.hint,&pending)==ESP_OK&&pending.dirty&&pending.position_pending&&!pending.sync_conflict&&
+        if(weread_progress_load(s_outbox.hint,&pending)==ESP_OK&&outbox_work_pending(&pending)&&
            !(pending.retry_after>now&&pending.retry_after-now<=300)){
             wr_copy(id,cap,s_outbox.hint);s_outbox.hint[0]=0;return ESP_OK;
         }
@@ -1048,7 +1077,7 @@ esp_err_t weread_progress_outbox_next(char *id,size_t cap,uint64_t now) { WR_GUA
         if(!entry){closedir(s_outbox.dir);s_outbox.dir=NULL;s_outbox.next_scan=now+30;return ESP_ERR_NOT_FOUND;}
         if(!wr_valid_id(entry->d_name))continue;
         weread_progress_t p;
-        if(weread_progress_load(entry->d_name,&p)!=ESP_OK||!p.dirty||!p.position_pending||p.sync_conflict)continue;
+        if(weread_progress_load(entry->d_name,&p)!=ESP_OK||!outbox_work_pending(&p))continue;
         if(p.retry_after>now&&p.retry_after-now<=300)continue;
         wr_copy(id,cap,entry->d_name);return ESP_OK;
     }
@@ -1085,9 +1114,36 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         esp_err_t err=weread_progress_load(id,&sent);if(err!=ESP_OK)return err;*out=sent;
         err=rescue_restore(id,&sent);if(err!=ESP_ERR_NOT_FOUND&&err!=ESP_OK)
             return outbox_failure(id,&session,&sent,err,now,out);
-        if(!sent.dirty||!sent.position_pending)return ESP_OK;
+        if(!sent.dirty||(!sent.position_pending&&!(sent.time_pending&&sent.reading_time>0)))return ESP_OK;
         if(sent.sync_conflict)return WEREAD_ERR_PROGRESS_CONFLICT;
         if(sent.retry_after>now&&sent.retry_after-now<=300)return ESP_ERR_TIMEOUT;
+    }
+    if(!sent.position_pending&&sent.time_pending){
+        int64_t used_end_ts=0;
+        esp_err_t err=send_time_only(id,&sent,&session,&used_end_ts);
+        if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
+        { WR_GUARD;
+            if(!identity_matches(&session))return ESP_ERR_INVALID_STATE;
+            weread_progress_t latest;err=weread_progress_load(id,&latest);if(err!=ESP_OK)return err;*out=latest;
+            if(latest.sync_conflict)return ESP_ERR_INVALID_STATE;
+            uint32_t acked_rt=sent.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
+                ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.reading_time;
+            uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
+            latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
+            if(latest.revision==sent.revision){
+                latest.position_pending=false;
+                latest.time_pending=(latest.reading_time>0);
+                latest.dirty=latest.time_pending;
+                latest.time_end_at=latest.time_pending?next_end:0u;
+            }else{
+                latest.dirty=latest.position_pending||(latest.reading_time>0);
+                if(!latest.reading_time){latest.time_pending=false;latest.time_end_at=0;}
+                else if(!latest.position_pending&&latest.updated_at==sent.updated_at)latest.time_end_at=next_end;
+            }
+            latest.last_report_ms=now_ms;latest.retry_after=0;latest.retry_count=0;
+            err=save(id,&latest);if(err==ESP_OK)*out=latest;
+        }
+        return err;
     }
     weread_progress_t cloud;uint32_t version=0;
     esp_err_t err=fetch_progress(id,&cloud,&version,NULL,&session,false);
@@ -1110,7 +1166,8 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             if(!time_snap.book_version)time_snap.book_version=version?version:cloud.book_version;
             baseline(&cloud,&cloud);if(version)cloud.base_version=version;
             latest=cloud;latest.reading_time=0;latest.pending_pages=0;
-            latest.dirty=latest.position_pending=latest.sync_conflict=false;
+            latest.dirty=latest.position_pending=latest.time_pending=latest.sync_conflict=false;
+            latest.time_end_at=0;
             latest.retry_after=0;latest.retry_count=0;latest.last_report_ms=now_ms;
             latest.revision=rev;
             err=save(id,&latest);
@@ -1135,7 +1192,8 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
     }
     if(resolved){
         for (unsigned chunk = 0; chunk < 7u && time_snap.reading_time > 0; ++chunk) {
-            esp_err_t terr=send_time_only(id,&time_snap,&session);
+            int64_t used_end_ts=0;
+            esp_err_t terr=send_time_only(id,&time_snap,&session,&used_end_ts);
             if(terr!=ESP_OK){
                 ESP_LOGW("weread","time-only upload skipped on cloud ahead id=%s err=%d",id,(int)terr);
                 break;
@@ -1143,12 +1201,14 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             uint32_t sent_rt=time_snap.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
                 ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:time_snap.reading_time;
             time_snap.reading_time-=sent_rt;
+            if(time_snap.reading_time>0)time_snap.time_end_at=prev_disjoint_hour_end(used_end_ts,sent_rt);
         }
         return ESP_OK;
     }
     bool time_only_ok=false;
+    int64_t used_end_ts=0;
     if(send_same_time){
-        esp_err_t terr=send_time_only(id,&sent,&session);
+        esp_err_t terr=send_time_only(id,&sent,&session,&used_end_ts);
         if(terr==ESP_ERR_INVALID_STATE)return outbox_failure(id,&session,&sent,terr,now,out);
         if(terr!=ESP_OK){
             ESP_LOGW("weread","time-only upload skipped on equal pos id=%s err=%d",id,(int)terr);
@@ -1156,7 +1216,7 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             time_only_ok=true;
         }
     }else{
-        err=send_progress(id,&sent,&session);
+        err=send_progress(id,&sent,&session,&used_end_ts);
         if(err!=ESP_OK)return outbox_failure(id,&session,&sent,err,now,out);
     }
     { WR_GUARD;
@@ -1165,14 +1225,20 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
         if(!latest.position_pending||latest.sync_conflict||!same_baseline(&latest,&sent))return ESP_ERR_INVALID_STATE;
         uint32_t acked_rt=(!send_same_time||time_only_ok)&&sent.reading_time>WEREAD_EINK_MAX_UPLOAD_READING_TIME
             ?WEREAD_EINK_MAX_UPLOAD_READING_TIME:sent.reading_time;
+        uint32_t next_end=prev_disjoint_hour_end(used_end_ts,acked_rt);
         if(latest.revision==sent.revision){
             latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
             latest.pending_pages=0;
-            latest.dirty=latest.position_pending=(latest.reading_time>0);
+            latest.position_pending=false;
+            latest.time_pending=(latest.reading_time>0);
+            latest.dirty=latest.time_pending;
+            latest.time_end_at=latest.time_pending?next_end:0u;
         }else{
             // 只核销已确认的样本；较新的位置和累计读秒继续排队。/ Acknowledge only the sent sample, retaining newer navigation and time.
             latest.reading_time=latest.reading_time>=acked_rt?latest.reading_time-acked_rt:0;
             latest.pending_pages=latest.pending_pages>=sent.pending_pages?latest.pending_pages-sent.pending_pages:0;
+            if(!latest.reading_time){latest.time_pending=false;latest.time_end_at=0;}
+            else if(acked_rt==WEREAD_EINK_MAX_UPLOAD_READING_TIME&&latest.updated_at==sent.updated_at)latest.time_end_at=next_end;
         }
         baseline(&latest,&sent);latest.last_report_ms=now_ms;latest.retry_after=0;latest.retry_count=0;
         err=save(id,&latest);if(err==ESP_OK)*out=latest;

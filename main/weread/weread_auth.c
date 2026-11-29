@@ -148,17 +148,18 @@ static void generate_install_id(char *out_id, size_t cap) {
 }
 
 static bool valid_legacy_device_id(const char *id) {
-    if (!id || !id[0] || strlen(id) >= sizeof(s_legacy_device_id) || valid_boox_device_id(id)) return false;
-    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
-        if (*p < 0x21u || *p > 0x7eu) return false;
+    if (!id || strlen(id) != 40u || strncmp(id, "eink", 4)) return false;
+    for (size_t i = 4u; i < 40u; ++i) {
+        if (i == 12u || i == 17u || i == 22u || i == 27u) {
+            if (id[i] != '-') return false;
+        } else if (!isxdigit((unsigned char)id[i])) {
+            return false;
+        }
     }
     return true;
 }
 
-static bool read_id_leaf(const char *leaf, char *dst, size_t cap, bool (*validate_fn)(const char *)) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf);
-    dst[0] = '\0';
+static bool read_id_leaf_exact(const char *path, char *dst, size_t cap, bool (*validate_fn)(const char *)) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
     char buf[128] = {0};
@@ -175,18 +176,28 @@ static bool read_id_leaf(const char *leaf, char *dst, size_t cap, bool (*validat
     return ok;
 }
 
-static void write_id_leaf(const char *leaf, const char *val) {
+static bool read_id_leaf(const char *leaf, char *dst, size_t cap, bool (*validate_fn)(const char *)) {
     char path[512];
     snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) {
-        ssize_t wr = write(fd, val, strlen(val));
-        (void)wr;
-#if !defined(ESP_PLATFORM)
-        fchmod(fd, 0600);
-#endif
-        close(fd);
+    dst[0] = '\0';
+    if (read_id_leaf_exact(path, dst, cap, validate_fn)) return true;
+    char prev[528];
+    if (snprintf(prev, sizeof(prev), "%s.previous", path) < (int)sizeof(prev) &&
+        read_id_leaf_exact(prev, dst, cap, validate_fn)) {
+        return true;
     }
+    dst[0] = '\0';
+    return false;
+}
+
+static bool write_id_leaf(const char *leaf, const char *val) {
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s", s_storage_root, leaf) >= (int)sizeof(path)) return false;
+    esp_err_t err = wr_write_bytes(path, val, strlen(val));
+#if !defined(ESP_PLATFORM)
+    if (err == ESP_OK && chmod(path, 0600)) err = ESP_FAIL;
+#endif
+    return err == ESP_OK;
 }
 
 static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
@@ -194,15 +205,17 @@ static void load_or_generate_id(const char *leaf, char *dst, size_t cap,
                                 void (*gen_fn)(char *, size_t)) {
     if (!read_id_leaf(leaf, dst, cap, validate_fn)) {
         gen_fn(dst, cap);
-        write_id_leaf(leaf, dst);
+        (void)write_id_leaf(leaf, dst);
     }
 }
 
 static void load_or_generate_device_id(void) {
-    if (read_id_leaf("device_id", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id)) {
-        write_id_leaf("device_id.legacy", s_legacy_device_id);
-    } else {
-        (void)read_id_leaf("device_id.legacy", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
+    bool legacy_ok = read_id_leaf("device_id.legacy", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id);
+    if (!legacy_ok && read_id_leaf("device_id", s_legacy_device_id, sizeof(s_legacy_device_id), valid_legacy_device_id)) {
+        if (!write_id_leaf("device_id.legacy", s_legacy_device_id)) {
+            generate_device_id(s_device_id, sizeof(s_device_id));
+            return;
+        }
     }
     load_or_generate_id("device_id", s_device_id, sizeof(s_device_id), valid_boox_device_id, generate_device_id);
 }
@@ -263,9 +276,10 @@ const char *weread_auth_get_legacy_device_id(void) {
 
 void weread_auth_clear_legacy_device_id(void) { WR_GUARD;
     s_legacy_device_id[0] = '\0';
-    char path[512];
+    char path[512], prev[528];
     if (snprintf(path, sizeof(path), "%s/device_id.legacy", s_storage_root) < (int)sizeof(path)) {
         (void)unlink(path);
+        if (snprintf(prev, sizeof(prev), "%s.previous", path) < (int)sizeof(prev)) (void)unlink(prev);
     }
 }
 

@@ -39,6 +39,7 @@ int main(int argc,char **argv){
     bool noted=false,rescued=false;const char *mode=argv[3];weread_progress_t before,p;
     if(!strcmp(mode,"legacy-device-id")){
         char dev_path[1200],leg_path[1200];
+        const char *old_uuid="eink12345678-1234-4123-8123-123456789abc";
         snprintf(dev_path,sizeof(dev_path),"%s/device_id",argv[1]);
         snprintf(leg_path,sizeof(leg_path),"%s/device_id.legacy",argv[1]);
         assert(weread_auth_init(argv[1])==ESP_OK);
@@ -47,17 +48,21 @@ int main(int argc,char **argv){
         strcpy(old_s.vid,"123");
         strcpy(old_s.access_token,"access-fixture");
         strcpy(old_s.refresh_token,"refresh-fixture");
-        strcpy(old_s.device_id,"legacy-uuid-device-001");
+        strcpy(old_s.device_id,old_uuid);
         strcpy(old_s.install_id,"eink3100000000000000000000000001");
         assert(weread_auth_save_session(&old_s)==ESP_OK&&weread_auth_load_session(&old_s)==ESP_OK);
         seed();move(20,5);before=pending();
         block_tf(true);
         assert(rescue_move(42,&before,&noted,&rescued)==ESP_OK&&noted&&rescued);
         // Simulate firmware upgrade overwriting old UUID device_id on disk & requiring re-login
-        FILE *df=fopen(dev_path,"wb");assert(df&&fputs("legacy-uuid-device-001",df)>=0&&!fclose(df));
+        FILE *df=fopen(dev_path,"wb");assert(df&&fputs(old_uuid,df)>=0&&!fclose(df));
         assert(weread_auth_clear_session()==ESP_OK);
         login(argv[1],"123","access-fixture");weread_client_set_transport(transport,NULL);
-        assert(access(leg_path,F_OK)==0&&strcmp(weread_auth_get_device_id(),"legacy-uuid-device-001")!=0);
+        assert(access(leg_path,F_OK)==0&&strcmp(weread_auth_get_device_id(),old_uuid)!=0);
+        // Simulate interrupted BOOX write leaving truncated "eink334691" in device_id while device_id.legacy exists
+        df=fopen(dev_path,"wb");assert(df&&fputs("eink334691",df)>=0&&!fclose(df));
+        login(argv[1],"123","access-fixture");weread_client_set_transport(transport,NULL);
+        assert(access(leg_path,F_OK)==0&&strcmp(weread_auth_get_device_id(),"eink334691")!=0);
         assert(weread_progress_load(id,&p)==ESP_OK&&p.chapter_offset==42);
         // Wrong vid and wrong card CID remain rejected even during legacy device migration.
         login(argv[1],"999","other-user");assert(weread_progress_load(id,&p)!=ESP_OK&&!p.chapter_uid);
@@ -68,7 +73,7 @@ int main(int argc,char **argv){
         block_tf(false);
         assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&!p.dirty&&p.chapter_offset==42);
         assert(access(leg_path,F_OK)!=0&&internal_erases==1);
-        puts("PASS legacy UUID device_id migrates to BOOX ID while recovering owner/CID-bound rescue slot and retiring device_id.legacy");
+        puts("PASS legacy UUID device_id migrates to BOOX ID cleanly even across truncated BOOX write and retires device_id.legacy");
         return 0;
     }
     login(argv[1],"123","access-fixture");weread_client_set_transport(transport,NULL);

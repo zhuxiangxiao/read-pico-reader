@@ -17,6 +17,7 @@ static const char *id="outbox_book";
 static weread_progress_t cloud={.chapter_uid=1,.chapter_index=1,.chapter_offset=10,.progress=10,.book_version=100};
 static unsigned writes,time_writes,reads,fail_write,write_count;
 static uint32_t last_sent_reading_time;
+static int64_t last_hour_min, last_hour_max;
 static bool armed,network_fail,empty_ack,cancelled,cloud_incomplete;
 static bool cancel_query(void *unused){(void)unused;return cancelled;}
 static unsigned block_stage,entered;
@@ -64,6 +65,20 @@ static esp_err_t transport(const char *url,const char *method,const char *header
         bool has_off=cJSON_IsNumber(off);uint32_t offset=has_off?(uint32_t)off->valuedouble:0;
         cJSON *rt=cJSON_GetObjectItemCaseSensitive(entry,"readingTime");
         last_sent_reading_time=cJSON_IsNumber(rt)?(uint32_t)rt->valuedouble:0;
+        last_hour_min=0;last_hour_max=0;
+        cJSON *hrs=cJSON_GetObjectItemCaseSensitive(entry,"hours");
+        if(cJSON_IsArray(hrs)){
+            int n=cJSON_GetArraySize(hrs);
+            for(int i=0;i<n;++i){
+                cJSON *h=cJSON_GetArrayItem(hrs,i);
+                cJSON *soh=h?cJSON_GetObjectItemCaseSensitive(h,"startOfHour"):NULL;
+                if(cJSON_IsNumber(soh)){
+                    int64_t val=(int64_t)soh->valuedouble;
+                    if(!last_hour_min||val<last_hour_min)last_hour_min=val;
+                    if(!last_hour_max||val>last_hour_max)last_hour_max=val;
+                }
+            }
+        }
         if(has_off)++writes;else ++time_writes;
         cJSON_Delete(o);block(2);
         if(!empty_ack&&has_off)cloud.chapter_offset=offset;
@@ -252,9 +267,17 @@ int main(int argc,char **argv){
         strcpy(delta.summary,"long-read");bool noted=false;
         assert(weread_progress_store(id,&delta,true,1700000200,&noted)==ESP_OK&&noted);
         assert(weread_progress_outbox_report(id,90000,1700000300,&p)==ESP_OK);
-        assert(last_sent_reading_time==86400&&p.dirty&&p.position_pending&&p.reading_time==3605);
+        assert(last_sent_reading_time==86400&&p.dirty&&!p.position_pending&&p.time_pending&&p.reading_time==3605);
+        int64_t pass1_min=last_hour_min;
+        assert(pass1_min>0&&writes==1&&time_writes==0);
+        // Simulate another device rewinding cloud position before the overflow time-only drain
+        cloud.chapter_offset=15;
+        char next[64];
+        assert(weread_progress_outbox_next(next,sizeof(next),1700000301)==ESP_OK&&!strcmp(next,id));
         assert(weread_progress_outbox_report(id,90001,1700000301,&p)==ESP_OK);
-        assert(last_sent_reading_time==3605&&!p.dirty&&!p.position_pending&&p.reading_time==0);
+        assert(writes==1&&time_writes==1&&cloud.chapter_offset==15);
+        assert(last_sent_reading_time==3605&&last_hour_max>0&&last_hour_max<pass1_min);
+        assert(!p.dirty&&!p.position_pending&&!p.time_pending&&p.reading_time==0);
     }else assert(false);
     weread_progress_outbox_reset();weread_shelf_clear();puts(argv[2]);return 0;
 }

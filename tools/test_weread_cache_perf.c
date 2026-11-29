@@ -26,6 +26,7 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 static uint64_t s_free_bytes = 512ULL * 1024ULL * 1024ULL;
 int perf_statvfs(const char *path, struct statvfs *buf) {
@@ -846,20 +847,20 @@ static void test_legacy_previous_and_sample_fallback(void) {
         assert(write_minimal_cached_chapter("perf_prev", dir_rel, body_txt) == ESP_OK);
         assert(weread_chapter_legacy_manifest_path("perf_prev", uid, mpath, sizeof(mpath)) == ESP_OK);
         assert(write_manifest_json(mpath, uid, 100, dir_rel) == ESP_OK);
-        if (i == 0) {
+        if (i == 0 || i == 3) {
             // Interrupted FAT rename leaves only chapter-<uid>.json.previous
             snprintf(ppath, sizeof(ppath), "%s.previous", mpath);
             assert(!rename(mpath, ppath));
         }
-        if (i == 9) {
-            // Damaged last chapter (missing position.map): >8 sample must fall back and not batch-mark idx 9
+        if (i == 3) {
+            // Unsampled middle backup-only chapter with missing position.map must NOT be marked cached even when first/mid/last pass!
             char bad_map[512];
-            assert(wr_cache_path("perf_prev", "chapters/v100-c110-g1/position.map", bad_map, sizeof(bad_map)) == ESP_OK);
+            assert(wr_cache_path("perf_prev", "chapters/v100-c104-g1/position.map", bad_map, sizeof(bad_map)) == ESP_OK);
             assert(!unlink(bad_map));
         }
     }
     assert(weread_chapter_cached("perf_prev", 101));
-    assert(!weread_chapter_cached("perf_prev", 110));
+    assert(!weread_chapter_cached("perf_prev", 104));
 
     weread_runtime_init();
     open_and_begin("weread://perf_prev", 4000);
@@ -867,15 +868,60 @@ static void test_legacy_previous_and_sample_fallback(void) {
     drain_worker();
     unsigned cached = 0, total = 0;
     weread_reader_cached_progress(&cached, &total);
-    // Chapters 0..8 (including 0 with .previous-only manifest) are cached; damaged ch 9 is NOT batch-marked!
+    // Chapters 0,1,2,4,5,6,7,8,9 are cached (9/10); backup-only damaged ch 3 (uid 104) is rejected even though first/mid/last passed!
     assert(cached == 9 && total == 10);
     assert(weread_chapter_cached("perf_prev", 101));
     assert(weread_reader_chapter_cached("weread://perf_prev", 0));
-    assert(!weread_reader_chapter_cached("weread://perf_prev", 9));
+    assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
     weread_reader_end(4100);
     book_weread_close();
+
+    // Rewrite S/CACHED.BIN as an old WRC1 (0x57524331) bitmap with LEGACY_ABSENT=1 & 0 cached bits; verify upgrade invalidates & rescans!
+    typedef struct {
+        uint32_t magic;
+        uint32_t book_version;
+        uint64_t vid_fnv64;
+        uint32_t saved_total;
+        uint32_t flags;
+        uint64_t prefix_uids_fnv64;
+        uint32_t crc32;
+    } perf_bmp_hdr_t;
+    char bin_path[512];
+    assert(wr_cache_path("perf_prev", "S/CACHED.BIN", bin_path, sizeof(bin_path)) == ESP_OK);
+    uint8_t raw_bin[64] = {0};
+    FILE *bf = fopen(bin_path, "rb");
+    assert(bf);
+    size_t blen = fread(raw_bin, 1, sizeof(raw_bin), bf);
+    assert(!fclose(bf) && blen == sizeof(perf_bmp_hdr_t) + 2u);
+    perf_bmp_hdr_t hdr = {0};
+    memcpy(&hdr, raw_bin, sizeof(hdr));
+    hdr.magic = UINT32_C(0x57524331);
+    hdr.flags = UINT32_C(1);
+    hdr.crc32 = 0;
+    memcpy(raw_bin, &hdr, sizeof(hdr));
+    memset(raw_bin + sizeof(hdr), 0, 2u);
+    hdr.crc32 = (uint32_t)crc32(0L, raw_bin, (uInt)blen);
+    memcpy(raw_bin, &hdr, sizeof(hdr));
+    assert(wr_write_bytes(bin_path, raw_bin, blen) == ESP_OK);
+
+    open_and_begin("weread://perf_prev", 4200);
+    assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_prev", "scan"));
+    drain_worker();
+    weread_reader_cached_progress(&cached, &total);
+    assert(cached == 9 && total == 10);
+    assert(weread_chapter_cached("perf_prev", 101));
+    assert(weread_reader_chapter_cached("weread://perf_prev", 0));
+    assert(!weread_reader_chapter_cached("weread://perf_prev", 3));
+    bf = fopen(bin_path, "rb");
+    assert(bf);
+    blen = fread(raw_bin, 1, sizeof(raw_bin), bf);
+    assert(!fclose(bf) && blen == sizeof(perf_bmp_hdr_t) + 2u);
+    memcpy(&hdr, raw_bin, sizeof(hdr));
+    assert(hdr.magic == UINT32_C(0x57524332));
+    weread_reader_end(4300);
+    book_weread_close();
     weread_runtime_stop();
-    puts("PASS: [9/9] .previous-only legacy manifest preserved and >8 damaged sample falls back without false batch marks");
+    puts("PASS: [9/9] unsampled .previous-only damaged chapter rejected & stale WRC1 bitmap rebuilt as WRC2");
 }
 
 int main(int argc, char **argv) {

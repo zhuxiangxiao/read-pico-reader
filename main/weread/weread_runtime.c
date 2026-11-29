@@ -560,7 +560,7 @@ static esp_err_t remove_cache(const char *path, unsigned depth) {
     }
     closedir(dir); return err;
 }
-#define WR_CACHE_BITMAP_MAGIC UINT32_C(0x57524331)
+#define WR_CACHE_BITMAP_MAGIC UINT32_C(0x57524332)
 #define WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT UINT32_C(1)
 typedef struct {
     uint32_t magic;
@@ -971,7 +971,14 @@ static esp_err_t scan_book_cache(const char *id) {
             return ESP_OK;
         }
         uint8_t *flat_man_bits = wr_alloc(bits_bytes);
-        if (!flat_man_bits) { closedir(dir); free(entries); return ESP_ERR_NO_MEM; }
+        uint8_t *flat_primary_bits = flat_man_bits ? wr_alloc(bits_bytes) : NULL;
+        if (!flat_man_bits || !flat_primary_bits) {
+            free(flat_primary_bits);
+            free(flat_man_bits);
+            closedir(dir);
+            free(entries);
+            return ESP_ERR_NO_MEM;
+        }
         size_t legacy_seen = 0;
         struct dirent *e;
         for (;;) {
@@ -985,19 +992,21 @@ static esp_err_t scan_book_cache(const char *id) {
             if (*p < '0' || *p > '9') continue;
             char *end = NULL;
             unsigned long parsed = strtoul(p, &end, 10);
-            if (!parsed || parsed > UINT32_MAX || !end ||
-                (strcasecmp(end, ".json") && strcasecmp(end, ".json.previous"))) continue;
+            if (!parsed || parsed > UINT32_MAX || !end) continue;
+            bool is_primary = !strcasecmp(end, ".json");
+            if (!is_primary && strcasecmp(end, ".json.previous")) continue;
             scan_uid_entry_t key = { .uid = (uint32_t)parsed, .idx = 0 };
             const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
             if (!match) continue;
             uint8_t mask = (uint8_t)(1u << (match->idx & 7u));
+            if (is_primary) flat_primary_bits[match->idx >> 3u] |= mask;
             if (!(flat_man_bits[match->idx >> 3u] & mask)) {
                 flat_man_bits[match->idx >> 3u] |= mask;
                 ++legacy_seen;
             }
         }
         closedir(dir);
-        if (!ok || scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+        if (!ok || scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
         if (!legacy_seen) {
             {
                 WR_GUARD;
@@ -1011,7 +1020,7 @@ static esp_err_t scan_book_cache(const char *id) {
             for (size_t i = 0; i < total; ++i) {
                 if (!(flat_man_bits[i >> 3u] & (uint8_t)(1u << (i & 7u)))) continue;
                 if (book_cache_bit(id, i)) continue;
-                if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                 uint32_t uid = book_cache_uid_for(id, i, NULL);
                 bool hit = uid && weread_chapter_cached(id, uid);
                 book_cache_mark(id, i, hit);
@@ -1029,7 +1038,7 @@ static esp_err_t scan_book_cache(const char *id) {
                 if (!strcmp(s_book_cache.id, id) && s_book_cache.flat_dir_bits) {
                     for (size_t i = 0; i < total; ++i) {
                         uint8_t mask = (uint8_t)(1u << (i & 7u));
-                        if ((flat_man_bits[i >> 3u] & s_book_cache.flat_dir_bits[i >> 3u]) & mask) {
+                        if ((flat_primary_bits[i >> 3u] & s_book_cache.flat_dir_bits[i >> 3u]) & mask) {
                             if (first_idx == SIZE_MAX) first_idx = i;
                             last_idx = i;
                             ++matched_count;
@@ -1039,7 +1048,7 @@ static esp_err_t scan_book_cache(const char *id) {
                         size_t target = matched_count / 2u, seen_match = 0;
                         for (size_t i = 0; i < total; ++i) {
                             uint8_t mask = (uint8_t)(1u << (i & 7u));
-                            if ((flat_man_bits[i >> 3u] & s_book_cache.flat_dir_bits[i >> 3u]) & mask) {
+                            if ((flat_primary_bits[i >> 3u] & s_book_cache.flat_dir_bits[i >> 3u]) & mask) {
                                 if (seen_match == target) { mid_idx = i; break; }
                                 ++seen_match;
                             }
@@ -1049,7 +1058,7 @@ static esp_err_t scan_book_cache(const char *id) {
             }
             bool batch_ok = false;
             if (first_idx != SIZE_MAX) {
-                if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                 uint32_t uid1 = book_cache_uid_for(id, first_idx, NULL);
                 bool ok1 = uid1 && weread_chapter_cached(id, uid1);
                 book_cache_mark(id, first_idx, ok1);
@@ -1057,7 +1066,7 @@ static esp_err_t scan_book_cache(const char *id) {
                 pause_ms(4);
                 bool ok_mid = ok1;
                 if (mid_idx != SIZE_MAX && mid_idx != first_idx && mid_idx != last_idx) {
-                    if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                    if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                     uint32_t uidm = book_cache_uid_for(id, mid_idx, NULL);
                     ok_mid = uidm && weread_chapter_cached(id, uidm);
                     book_cache_mark(id, mid_idx, ok_mid);
@@ -1066,7 +1075,7 @@ static esp_err_t scan_book_cache(const char *id) {
                 }
                 bool ok2 = ok1;
                 if (last_idx != first_idx) {
-                    if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                    if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                     uint32_t uid2 = book_cache_uid_for(id, last_idx, NULL);
                     ok2 = uid2 && weread_chapter_cached(id, uid2);
                     book_cache_mark(id, last_idx, ok2);
@@ -1074,7 +1083,7 @@ static esp_err_t scan_book_cache(const char *id) {
                     pause_ms(4);
                 }
                 if (ok1 && ok_mid && ok2) {
-                    book_cache_mark_batch_flat(id, flat_man_bits, first_idx, ok1, last_idx, ok2);
+                    book_cache_mark_batch_flat(id, flat_primary_bits, first_idx, ok1, last_idx, ok2);
                     batch_ok = true;
                 }
             }
@@ -1082,7 +1091,21 @@ static esp_err_t scan_book_cache(const char *id) {
                 for (size_t i = 0; i < total; ++i) {
                     if (!(flat_man_bits[i >> 3u] & (uint8_t)(1u << (i & 7u)))) continue;
                     if (i == first_idx || i == mid_idx || i == last_idx || book_cache_bit(id, i)) continue;
-                    if (scan_should_yield()) { free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                    if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
+                    uint32_t uid = book_cache_uid_for(id, i, NULL);
+                    bool hit = uid && weread_chapter_cached(id, uid);
+                    book_cache_mark(id, i, hit);
+                    ++verified;
+                    pause_ms(4);
+                }
+            } else {
+                // Always verify backup-only (.json.previous) manifests individually instead of batch-marking.
+                for (size_t i = 0; i < total; ++i) {
+                    size_t byte = i >> 3u;
+                    uint8_t mask = (uint8_t)(1u << (i & 7u));
+                    if (!((flat_man_bits[byte] & ~flat_primary_bits[byte]) & mask)) continue;
+                    if (book_cache_bit(id, i)) continue;
+                    if (scan_should_yield()) { free(flat_primary_bits); free(flat_man_bits); free(entries); return ESP_ERR_INVALID_STATE; }
                     uint32_t uid = book_cache_uid_for(id, i, NULL);
                     bool hit = uid && weread_chapter_cached(id, uid);
                     book_cache_mark(id, i, hit);
@@ -1095,6 +1118,7 @@ static esp_err_t scan_book_cache(const char *id) {
                 if (!strcmp(s_book_cache.id, id)) s_book_cache.legacy_done = true;
             }
         }
+        free(flat_primary_bits);
         free(flat_man_bits);
     }
 
@@ -1134,8 +1158,9 @@ static esp_err_t scan_book_cache(const char *id) {
                 continue;
             char *end = NULL;
             unsigned long parsed = strtoul(e->d_name, &end, 16);
-            if (!parsed || parsed > UINT32_MAX || !end || end == e->d_name ||
-                (strcasecmp(end, ".jsn") && strcasecmp(end, ".jsn.previous"))) continue;
+            if (!parsed || parsed > UINT32_MAX || !end || end == e->d_name) continue;
+            bool is_prev = strcasecmp(end, ".jsn") != 0;
+            if (is_prev && strcasecmp(end, ".jsn.previous")) continue;
             scan_uid_entry_t key = { .uid = (uint32_t)parsed, .idx = 0 };
             const scan_uid_entry_t *match = bsearch(&key, entries, total, sizeof(*entries), compare_scan_uid);
             if (!match || book_cache_bit(id, match->idx)) continue;
@@ -1143,7 +1168,7 @@ static esp_err_t scan_book_cache(const char *id) {
             char root_leaf[128] = "";
             bool hit = weread_chapter_manifest_root_matches(id, key.uid, root_leaf, sizeof(root_leaf));
             if (hit) {
-                if (!strncmp(root_leaf, "chapters/", 9) && total > 8u) {
+                if (!is_prev && !strncmp(root_leaf, "chapters/", 9) && total > 8u) {
                     WR_GUARD;
                     hit = !strcmp(s_book_cache.id, id) && s_book_cache.flat_dir_bits &&
                           (s_book_cache.flat_dir_bits[match->idx >> 3u] & (uint8_t)(1u << (match->idx & 7u))) != 0;
@@ -1511,7 +1536,7 @@ static void consume_reader_result(void) {
         if(s_reader.durable_valid&&s_result.local.revision==s_reader.durable.revision){
             s_reader.durable=s_result.local;
             s_reader.state=weread_progress_state(&s_result.local);
-            s_reader.retry=s_result.local.dirty&&s_result.local.position_pending&&!s_result.local.sync_conflict;
+            s_reader.retry=s_reader.state==WR_PROGRESS_PENDING;
             if(s_result.error==ESP_OK){s_reader.rescued=false;s_reader.report_at=0;s_reader.report_due=s_reader.last_tick+60000;}
         }
     }
@@ -1520,7 +1545,7 @@ static void consume_reader_result(void) {
             s_result.local.revision == s_reader.durable.revision) {
             s_reader.durable = s_result.local;
             s_reader.state = weread_progress_state(&s_result.local);
-            s_reader.retry = s_result.local.dirty && s_result.local.position_pending && !s_result.local.sync_conflict;
+            s_reader.retry = s_reader.state == WR_PROGRESS_PENDING;
         }
     }
     if (s_result.job == WR_JOB_CHAPTER && s_result.chapter_idx != SIZE_MAX) {
@@ -1806,8 +1831,7 @@ void weread_reader_begin(const char *uri, uint64_t now) {
             s_reader.anchor_uid=s_choice.progress.chapter_uid;s_reader.anchor_index=s_choice.progress.chapter_index;
             s_reader.anchor_offset=s_choice.progress.chapter_offset;s_reader.anchor_percent=s_choice.progress.progress;
             wr_display_copy(s_reader.summary,sizeof(s_reader.summary),s_choice.progress.summary);
-            s_reader.retry=s_choice.progress.dirty&&s_choice.progress.position_pending&&!s_choice.progress.sync_conflict;
-            s_reader.state=weread_progress_state(&s_choice.progress);s_reader.durable=s_choice.progress;s_reader.durable_valid=true;
+            s_reader.state=weread_progress_state(&s_choice.progress);s_reader.retry=s_reader.state==WR_PROGRESS_PENDING;s_reader.durable=s_choice.progress;s_reader.durable_valid=true;
             s_reader.media_valid=weread_progress_capture_media(s_reader.media_id);s_reader.active=true;s_reader.report_due=now+60000;
             s_reader.plain_text=book_weread_plain_text();
             s_reader.total_chapters=book_weread_count();
@@ -1937,7 +1961,7 @@ esp_err_t weread_reader_save(uint64_t now){
         s_reader.pages=0;s_reader.active_ms%=1000;s_reader.changed=false;s_reader.last_store=now;
         s_reader.anchor_uid=sample->chapter_uid;s_reader.anchor_index=sample->chapter_index;
         s_reader.anchor_offset=sample->chapter_offset;s_reader.anchor_percent=sample->progress;s_reader.anchor=true;
-        s_reader.state=weread_progress_state(sample);s_reader.retry=sample->dirty&&sample->position_pending&&!sample->sync_conflict;
+        s_reader.state=weread_progress_state(sample);s_reader.retry=s_reader.state==WR_PROGRESS_PENDING;
         s_reader.durable=*sample;s_reader.durable_valid=true;s_reader.rescued=rescued;s_reader.pending_coordinate=false;
         if(!mapped||s_reader.nav_version!=s_reader.owner_version)s_reader.owner_version=s_reader.nav_version;
     }
