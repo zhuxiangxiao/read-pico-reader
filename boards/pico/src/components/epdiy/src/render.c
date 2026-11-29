@@ -12,6 +12,7 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,6 +43,10 @@ const int clear_cycle_time = 15;
     } while (0)
 
 static RenderContext_t render_context;
+static atomic_int s_scan_busy_depth;
+void epd_display_scan_begin(void) { atomic_fetch_add_explicit(&s_scan_busy_depth, 1, memory_order_acq_rel); }
+void epd_display_scan_end(void) { atomic_fetch_sub_explicit(&s_scan_busy_depth, 1, memory_order_acq_rel); }
+bool epd_display_scan_active(void) { return atomic_load_explicit(&s_scan_busy_depth, memory_order_acquire) > 0; }
 static const uint8_t* const* s_phase_luts;
 static const int8_t* s_line_phase;
 static const int* s_col_band_x0;
@@ -131,6 +136,16 @@ void epd_leading_skip_discard(void) {
 
 int epd_last_leading_skip(void) {
     return s_last_leading_skip;
+}
+
+// 扫描计数只在显示锁内由 epd_draw_base 递增，读取方取差值，不需要原子操作。
+// Scan totals only grow inside epd_draw_base under the display lock; readers diff samples.
+static uint32_t s_scan_count, s_scan_frames, s_scan_skipped;
+
+void epd_scan_totals(uint32_t* scans, uint32_t* frames, uint32_t* skipped) {
+    if (scans) *scans = s_scan_count;
+    if (frames) *frames = s_scan_frames;
+    if (skipped) *skipped = s_scan_skipped;
 }
 
 static void build_first_active(const EpdWaveformPhases* phases) {
@@ -316,6 +331,9 @@ enum EpdDrawError IRAM_ATTR epd_draw_base(
 
     render_context.current_frame = skip;
     render_context.cycle_frames = frame_count - skip;
+    ++s_scan_count;
+    s_scan_frames += (uint32_t)(frame_count - skip);
+    s_scan_skipped += (uint32_t)skip;
     render_context.phase_times = NULL;
     if (waveform_phases != NULL && waveform_phases->phase_times != NULL) {
         render_context.phase_times = waveform_phases->phase_times;
@@ -325,7 +343,9 @@ enum EpdDrawError IRAM_ATTR epd_draw_base(
         render_context.line_mask, drawn_columns, render_context.display_width / 4
     );
 
+    epd_display_scan_begin();
     lcd_do_update(&render_context);
+    epd_display_scan_end();
     render_context.phase_luts = NULL;
     render_context.line_phase = NULL;
     render_context.col_band_x0 = NULL;

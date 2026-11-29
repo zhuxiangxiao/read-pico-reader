@@ -49,7 +49,12 @@ static esp_err_t transport(const char *url, const char *method, const char *head
             assert(!cJSON_HasObjectItem(b, "chapterIdx") && !cJSON_HasObjectItem(b, "chapterOffset"));
         }
         cJSON_Delete(req);
-        response = "{\"succ\":1}";
+        if (mode == 4) {
+            *status = 401;
+            response = "{\"errCode\":-2012}";
+        } else {
+            response = "{\"succ\":1}";
+        }
     } else if (strstr(url, "/book/read")) {
         assert(!strcmp(method, "POST"));
         cJSON *request = cJSON_Parse(body);
@@ -210,7 +215,15 @@ int main(void) {
         int bt_before = batch_time_reads; sr_before = single_reads;
         assert(weread_progress_outbox_report("test_book_101",90500,1700000190,&reported)==ESP_OK);
         assert(batch_time_reads == bt_before + 1 && single_reads == sr_before && reported.chapter_uid == 2 && !reported.dirty);
-        info_response = NULL; progress_response = NULL;
+
+        // Repeated 401 on report fails cleanly with retry backoff and preserves dirty position
+        weread_progress_outbox_reset();
+        progress_response = "{\"bookId\":\"test_book_101\",\"book\":{\"chapterUid\":1,\"chapterIdx\":1,\"chapterOffset\":60,\"progress\":25,\"bookVersion\":100}}";
+        assert(weread_progress_note("test_book_101",1,1,180,40,2,1,"outbox-401-retain",1700000200)==ESP_OK);
+        mode = 4;
+        assert(weread_progress_outbox_report("test_book_101",90600,1700000210,&reported) != ESP_OK);
+        assert(reported.dirty && reported.position_pending && reported.retry_count >= 1);
+        mode = 0; info_response = NULL; progress_response = NULL;
     }
     strcpy(session.vid, "999"); assert(weread_auth_save_session(&session) == ESP_OK && weread_auth_load_session(&session) == ESP_OK);
     assert(weread_progress_load("test_book_101", &local) != ESP_OK);

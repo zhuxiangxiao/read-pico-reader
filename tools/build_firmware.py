@@ -92,6 +92,7 @@ def export(build, output, board, version=None, ota_origin=None):
     cache = build / 'CMakeCache.txt'
     experimental_pie = board == 'metalio47' and cache.exists() and 'METALIO_PIE_PIXELS:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_ripple = board == 'metalio47' and cache.exists() and 'METALIO_TEXT_RIPPLE_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
+    rc110_ripple = board == 'metalio47' and cache.exists() and 'METALIO_RC110_RIPPLE_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_panel37 = board == 'metalio47' and cache.exists() and 'METALIO_READER_PANEL37_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_shelf37 = board == 'metalio47' and cache.exists() and 'METALIO_SHELF37_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_fast_panels = board == 'metalio47' and cache.exists() and 'METALIO_FAST_READER_PANELS:BOOL=ON' in cache.read_text(encoding='utf-8')
@@ -100,6 +101,7 @@ def export(build, output, board, version=None, ota_origin=None):
     experimental_trimmed_waveform = board == 'metalio47' and cache.exists() and 'METALIO_TRIMMED_WAVEFORM:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_main_clean = board == 'metalio47' and cache.exists() and 'METALIO_MAIN_CLEAN_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_main_clean |= board == 'pico' and cache.exists() and 'PICO_MAIN_CLEAN_EXPERIMENT:BOOL=ON' in cache.read_text(encoding='utf-8')
+    turn_timing = board == 'pico' and cache.exists() and 'PICO_TURN_TIMING:BOOL=ON' in cache.read_text(encoding='utf-8')
     experimental_network = board == 'metalio47' and cache.exists() and 'METALIO_NETWORK_PROBE:BOOL=ON' in cache.read_text(encoding='utf-8')
     transfer_start = board == 'metalio47' and cache.exists() and 'METALIO_LOCAL_TRANSFER_START:BOOL=ON' in cache.read_text(encoding='utf-8')
     config_header=build/'config/sdkconfig.h'
@@ -108,7 +110,8 @@ def export(build, output, board, version=None, ota_origin=None):
         raise ValueError('S31 early-key bootloader exceeds the existing 0x2000..0x8000 region')
     manifest = {'name': info['name'], 'version': identity['version'], 'board': board,
                 'experimental_pie_pixels': bool(experimental_pie),
-                'experimental_text_ripple': bool(experimental_ripple),
+                'experimental_text_ripple': bool(experimental_ripple or rc110_ripple),
+                'experimental_rc110_ripple': bool(rc110_ripple),
                 'experimental_reader_panel37': bool(experimental_panel37),
                 'experimental_shelf37': bool(experimental_shelf37),
                 'experimental_fast_reader_panels': bool(experimental_fast_panels),
@@ -117,6 +120,7 @@ def export(build, output, board, version=None, ota_origin=None):
                 'experimental_trimmed_waveform': bool(experimental_trimmed_waveform),
               'experimental_main_clean': bool(experimental_main_clean),
                 'experimental_network_probe': bool(experimental_network),
+                'local_turn_timing': bool(turn_timing),
                 'local_transfer_start_test': bool(transfer_start),
                 'experimental_early_power_key': bool(early_key),
                 'requires_bootloader_update': bool(early_key),
@@ -161,7 +165,8 @@ def export(build, output, board, version=None, ota_origin=None):
               'partitions': entries, 'bootloader_offset': expected_offsets['bootloader'],
               'esptool_stub': loader['stub'], 'free_app_bytes': entries['ota_0'][3] - identity['size'],
               'experimental_pie_pixels': bool(experimental_pie),
-              'experimental_text_ripple': bool(experimental_ripple),
+              'experimental_text_ripple': bool(experimental_ripple or rc110_ripple),
+                'experimental_rc110_ripple': bool(rc110_ripple),
               'experimental_reader_panel37': bool(experimental_panel37),
               'experimental_shelf37': bool(experimental_shelf37),
               'experimental_fast_reader_panels': bool(experimental_fast_panels),
@@ -202,6 +207,7 @@ def build_one(board, args):
                '-DCCACHE_ENABLE=OFF', '-DMETALIO_LOCAL_LATENCY=OFF',
                '-DMETALIO_PIE_PIXELS=' + ('ON' if board == 'metalio47' and args.s31_pie else 'OFF'),
                '-DMETALIO_TEXT_RIPPLE_EXPERIMENT=' + ('ON' if board == 'metalio47' and args.s31_text_ripple else 'OFF'),
+               '-DMETALIO_RC110_RIPPLE_EXPERIMENT=' + ('ON' if board == 'metalio47' and getattr(args,'s31_rc110_ripple',False) else 'OFF'),
                '-DMETALIO_READER_PANEL37_EXPERIMENT=' + ('ON' if board == 'metalio47' and args.s31_reader_panel37 else 'OFF'),
                '-DMETALIO_SHELF37_EXPERIMENT=' + ('ON' if board == 'metalio47' and args.s31_shelf37 else 'OFF'),
                '-DMETALIO_FAST_READER_PANELS=' + ('ON' if board == 'metalio47' and args.s31_fast_reader_panels else 'OFF'),
@@ -210,6 +216,7 @@ def build_one(board, args):
                '-DMETALIO_TRIMMED_WAVEFORM=' + ('ON' if board == 'metalio47' and args.s31_trimmed_waveform else 'OFF'),
                '-DMETALIO_MAIN_CLEAN_EXPERIMENT=' + ('ON' if board == 'metalio47' and args.s31_main_clean else 'OFF'),
                '-DPICO_MAIN_CLEAN_EXPERIMENT=' + ('ON' if board == 'pico' and args.pico_main_clean else 'OFF'),
+               '-DPICO_TURN_TIMING=' + ('ON' if board == 'pico' and getattr(args, 'pico_turn_timing', False) else 'OFF'),
                '-DMETALIO_UI_GRAY22_EXPERIMENT=OFF',
                '-DMETALIO_NETWORK_PROBE=' + ('ON' if board == 'metalio47' and args.s31_network_probe else 'OFF'),
                '-DMETALIO_LOCAL_TRANSFER_START=' + ('ON' if board == 'metalio47' and getattr(args, 's31_transfer_startup_test', False) else 'OFF'),
@@ -268,7 +275,7 @@ def build_one(board, args):
                   'CONFIG_ESP_WIFI_STATIC_TX_BUFFER':'y','CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER':'n',
                   'CONFIG_ESP_WIFI_TX_BUFFER_TYPE':'0','CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM':'6',
                   'CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM':'4','CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP':'y',
-                  'CONFIG_ESP_WIFI_IRAM_OPT':'n','CONFIG_ESP_WIFI_RX_IRAM_OPT':'n','CONFIG_ESP_WIFI_SLP_IRAM_OPT':'n',
+                  'CONFIG_ESP_WIFI_IRAM_OPT':'n','CONFIG_ESP_WIFI_RX_IRAM_OPT':'y','CONFIG_ESP_WIFI_SLP_IRAM_OPT':'n',
                   'CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL':'16','CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF':'5',
                   'CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS':'48','CONFIG_LWIP_TCP_SACK_OUT':'y','CONFIG_LWIP_TCP_SND_BUF_DEFAULT':'5760',
                   'CONFIG_LWIP_TCPIP_RECVMBOX_SIZE':'64','CONFIG_LWIP_TCP_MSS':'1440',
@@ -325,6 +332,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--s31-pie', action='store_true', help='Explicit local S31 PIE experiment; normal builds stay C')
+    parser.add_argument('--s31-rc110-ripple', action='store_true', help='Local S31 RC110 reading ripple; retain ordinary turns and other fixes')
     parser.add_argument('--s31-text-ripple', action='store_true', help='Explicit local S31 four-level text-ripple experiment; ordinary builds remain full grayscale')
     parser.add_argument('--s31-reader-panel37', action='store_true', help='Explicit local S31 GL37 panel experiment; cleanup and normal builds stay native48')
     parser.add_argument('--s31-shelf37', action='store_true', help='Explicit local S31 GL37 shelf art/chrome experiment; other pages/cleanup stay unchanged')
@@ -333,6 +341,7 @@ def main():
     parser.add_argument('--s31-settings-short-motion', action='store_true', help='Local S31 settings-motion-only DU14; reader/other pages and idle white recovery stay unchanged')
     parser.add_argument('--s31-trimmed-waveform', action='store_true', help='Local S31 rollback to the trimmed 37-phase waveform; normal builds keep vendor full 48')
     parser.add_argument('--pico-main-clean', action='store_true', help='Local Pico root-switch erasure using its own LUTs within40 phases')
+    parser.add_argument('--pico-turn-timing', action='store_true', help='Local Pico per-turn stage timing log on the console; never deliver')
     parser.add_argument('--s31-main-clean', action='store_true', help='Local S31 root-switch quality: six/eight changed-white drives plus two release holds')
     parser.add_argument('--s31-network-probe', action='store_true', help='Local S31 read-only radio counters; not a delivery default')
     parser.add_argument('--s31-transfer-startup-test', action='store_true', help='Unattended local S31 transfer startup; never deliver')
@@ -351,6 +360,8 @@ def main():
             parser.error(str(err))
     if args.s31_pie and args.board == 'pico':
         parser.error('--s31-pie requires metalio47 or all')
+    if args.s31_rc110_ripple and args.board == 'pico':
+        parser.error('--s31-rc110-ripple requires metalio47 or all')
     if args.s31_text_ripple and args.board == 'pico':
         parser.error('--s31-text-ripple requires metalio47 or all')
     if args.s31_reader_panel37 and args.board == 'pico':
@@ -367,6 +378,8 @@ def main():
         parser.error('--s31-trimmed-waveform requires metalio47 or all')
     if args.pico_main_clean and args.board == 'metalio47':
         parser.error('--pico-main-clean requires pico or all')
+    if args.pico_turn_timing and args.board == 'metalio47':
+        parser.error('--pico-turn-timing requires pico or all')
     if args.s31_main_clean and args.board == 'pico':
         parser.error('--s31-main-clean requires metalio47 or all')
     if args.s31_network_probe and args.board == 'pico':

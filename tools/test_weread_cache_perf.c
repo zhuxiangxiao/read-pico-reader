@@ -288,6 +288,10 @@ static esp_err_t mock_request(const char *url, const char *method, const char *h
         snprintf(json, sizeof(json),
             "{\"book\":{\"chapterUid\":%u,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0,\"bookVersion\":%u}}",
             (unsigned)puid, (unsigned)s_cur_version);
+    } else if (strstr(url, "/feature")) {
+        snprintf(json, sizeof(json), "{\"feature\":{\"guest_token\":\"mock_gt\"}}");
+    } else if (strstr(url, "/config")) {
+        snprintf(json, sizeof(json), "{\"token\":\"mock_ct\"}");
     } else if (strstr(url, "/book/read") || strstr(url, "/book/batchUploadProgress")) {
         snprintf(json, sizeof(json), "{\"succ\":1}");
     } else {
@@ -347,6 +351,7 @@ static esp_err_t mock_download(const char *url, const char *headers, FILE *out, 
 
 static void open_and_begin(const char *uri, uint64_t now) {
     assert(!strncmp(uri, "weread://", 9));
+    drain_worker();
     assert(weread_runtime_start(WR_JOB_OPEN, uri + 9, NULL));
     drain_worker();
     if (!weread_reader_open_ready(uri)) assert(weread_reader_prepare_open(uri) == ESP_OK);

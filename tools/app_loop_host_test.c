@@ -12,8 +12,9 @@ uint8_t app_settings_system_contrast(void) {return 100;}
 void pico_boot_ready(void) {}
 void app_book_cover_mode_changed(void) {}
 void app_home_cover_mode_changed(void) {}
-esp_err_t pico_boot_save_resume(const pico_resume_t *resume) { (void)resume; return ESP_OK; }
-void pico_boot_clear_resume(void) {}
+static bool resume_checkpoint_live,resume_checkpoint_saved;
+esp_err_t pico_boot_save_resume(const pico_resume_t *resume) { (void)resume; resume_checkpoint_live=resume_checkpoint_saved=true; return ESP_OK; }
+void pico_boot_clear_resume(void) { resume_checkpoint_live=false; }
 bool app_book_resume_context(char *p,size_t c,bool *f) { (void)p;(void)c;(void)f;return false; }
 bool test_reader_open;
 #include "read_pico_transfer.h"
@@ -54,7 +55,7 @@ static int sample_count, step, ticks, enters, exits, touch_calls, keys[3], event
 static int menus, highlights, restores, fulls, mode, tick_consumed[32];
 static int long_keys;
 static uint8_t idle_minutes;
-static int idle_locks, before_locks, lock_feedback_calls, lock_badges, wake_clean_requests;
+static int idle_locks, before_locks, after_locks, lock_feedback_calls, lock_badges, wake_clean_requests;
 static bool feedback_enabled;
 static int wake_present_before, network_resumes;
 static bool resume_test, fresh_key_sent, resume_drain_blocked;
@@ -219,7 +220,8 @@ void read_pico_transfer_resume_after_sleep(void) {assert(wake_clean_requests>net
 
 void app_lock_feedback(EpdiyHighlevelState*h) {(void)h;++lock_feedback_calls;if(feedback_enabled){assert(!before_locks&&!idle_locks);++lock_badges;}}
 void app_lock_wait_key_idle(int ms) {(void)ms;}
-esp_err_t app_enter_host_sleep(app_sleep_mode_t mode) {assert(mode==APP_SLEEP_OFF);++shutdowns;longjmp(done,1);}
+// 关机前先保存检查点，再按PR112清掉恢复记录，下次冷启动回主页。/ The checkpoint is saved, then cleared before power-off (PR112) so the next boot is cold.
+esp_err_t app_enter_host_sleep(app_sleep_mode_t mode) {assert(resume_checkpoint_saved&&!resume_checkpoint_live);resume_checkpoint_saved=false;assert(mode==APP_SLEEP_OFF);++shutdowns;longjmp(done,1);}
 void app_restart_host(void) {++restarts;longjmp(done,1);}
 void epd_poweroff(void) {}
 const char* app_settings_font_path(void) {return "builtin";}
@@ -296,7 +298,7 @@ static void reset(void) {
     ble_enabled=saved_wifi=upload_busy=click_enabled=click_active=false;
     transfer_status=(read_pico_transfer_status_t){0};
     quick_draws=quick_gl=quick_du=wifi_starts=wifi_stops=ble_resets=click_presses=click_restores=0;
-    main_fast=main_water=false;shelf_exit_arms=0;idle_minutes=0;idle_locks=before_locks=lock_feedback_calls=lock_badges=wake_clean_requests=0;feedback_enabled=false;online_busy=false;
+    main_fast=main_water=false;shelf_exit_arms=0;idle_minutes=0;idle_locks=before_locks=after_locks=lock_feedback_calls=lock_badges=wake_clean_requests=0;feedback_enabled=false;online_busy=false;
     nav_arms=nav_draws=nav_full_arms=nav_area_draws=0;nav_armed=NULL;
     main_source_visible=main_target_visible=true;
     auto_recovery_test=test_usb_active=false;recovery_calls=health_polls=0;recovery_step=-1;covers_busy_until=avatar_busy_until=-1;
@@ -324,6 +326,7 @@ static void home_case(void) {
 }
 static bool product_menu_disabled(app_ctx_t *ctx) {(void)ctx;return false;}
 static void before_lock(app_ctx_t *ctx) {(void)ctx;if(check_clean_action)assert(frame[0]==0x11&&panel_marker==0x11);++before_locks;}
+static void after_lock(app_ctx_t *ctx) {(void)ctx;++after_locks;}
 static bool main_first(app_ctx_t* ctx) {(void)ctx;return main_source_visible;}
 static bool main_second(app_ctx_t* ctx) {(void)ctx;return main_target_visible;}
 static void enter_subview(app_ctx_t* ctx) {enter(ctx);main_target_visible=false;}
@@ -551,9 +554,9 @@ int main(void) {
     }
     puts("PASS: real loop media recovery joins consumers, restores font once, retries with backoff and respects upload/OTA/USB ownership");
 #endif
-    reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;
+    reset();idle_minutes=1;time_step=60000000;first.on_before_lock=before_lock;first.on_after_lock=after_lock;
     add(0,0,0,0);add(0,0,0,0);run();
-    assert(idle_locks==1&&before_locks==1&&wake_clean_requests==1); // Real scheduler flushes before automatic lock.
+    assert(idle_locks==1&&before_locks==1&&after_locks==1&&wake_clean_requests==1); // Real scheduler flushes before automatic lock.
     reset();idle_minutes=1;time_step=60000000;shake_activity=true;
     add(0,0,0,0);run();assert(!idle_locks);
     reset();idle_minutes=1;time_step=60000000;shake_activity=true;

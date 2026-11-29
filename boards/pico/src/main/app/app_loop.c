@@ -96,7 +96,7 @@
 
 // 触摸芯片报点率远高于屏幕，主循环空转一轮只等这么久。
 // Touch reports far faster than the panel; idle this long per loop.
-#define LOOP_TICK_MS 5
+#define LOOP_TICK_MS 2
 // SD 卡插上或者刚挂好时，隔一会儿再试一次存在设置里的字体。
 // Retry the saved SD font shortly after a card appears or mounts.
 #define FONT_RETRY_INTERVAL_MS 750
@@ -264,13 +264,14 @@ void app_lock_ignore_for(int64_t ms) {
 
 // 网络恢复可能阻塞；收齐期间的旧按键后，再开始原保护窗口和空闲计时。
 // Network restoration may block. Drain queued keys before restarting the existing guard and idle clocks.
-static void finish_lock_resume(app_ctx_t *ctx, int64_t *last_input_ms) {
+static void finish_lock_resume(app_ctx_t *ctx, const app_desc_t *current, int64_t *last_input_ms) {
     (void)ble_pt_take_standby();
     read_pico_transfer_resume_after_sleep();
     read_pico_pmu_drain_events();
     ctx->now_ms = esp_timer_get_time() / 1000;
     *last_input_ms = ctx->now_ms;
     s_lock_ignore_until_ms = ctx->now_ms + APP_LOCK_IGNORE_BOOT_MS;
+    if (current && current->on_after_lock) current->on_after_lock(ctx);
 }
 
 // 引导出口只接受已经持久化的完成/跳过，子页返回仍由引导拥有。
@@ -620,6 +621,7 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
         if (probe == ESP_ERR_NOT_FINISHED) return false;
     }
     if (err == ESP_ERR_NOT_FINISHED) return false;
+    if ((err != ESP_OK || !info.mounted) && app_sleep_media_settling()) return false;
     bool ready = err == ESP_OK && info.mounted;
     bool lost = *mounted && !ready;
     bool gained = !*mounted && ready;
@@ -659,20 +661,30 @@ static bool prepare_lock(app_ctx_t *ctx, const app_desc_t *current, bool feedbac
         resume.tab = app_book_resume_origin();
         resume.fullscreen = fullscreen;
     }
-    (void)pico_boot_save_resume(&resume);
-    return true;
+    const bool position_ready = current != &app_book || app_book_checkpoint_ready();
+    const bool checkpoint_ready = pico_boot_save_resume(&resume) == ESP_OK;
+    app_lock_set_resume_ready(position_ready && checkpoint_ready);
+    return position_ready && checkpoint_ready;
 }
 static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool restart) {
-    if(!prepare_lock(ctx,current,false))return;
+    if (!prepare_lock(ctx, current, false)) {
+        ESP_LOGW(TAG, "power-off deferred: current position or resume checkpoint not saved");
+        app_present(ctx, current, APP_REDRAW_PAGE);
+        return;
+    }
     ui_power_final_draw(ctx->fb, restart);
     guard_draw_result(ctx->hl, update_display_full(ctx->hl));
     app_lock_wait_key_idle(800);
     epd_poweroff();
+    // 电源动作前清掉恢复记录：重启/关机应从主页冷启动，而不是恢复成锁屏或上次页面。
+    // Clear the resume record before the handoff so restart or power-off boots cold to Home
+    // instead of resuming the lock screen or the previous page.
     pico_boot_clear_resume();
     if (restart) app_restart_host();
     esp_err_t error = app_enter_host_sleep(APP_SLEEP_OFF);
     if (error != ESP_OK) ESP_LOGW(TAG, "power off failed: %s", esp_err_to_name(error));
     // 关机交接失败时回到可操作原页；不关闭书籍后再重新自动开书。/ A failed shutdown returns to the operable current page without closing/reopening the book.
+    pico_boot_clear_resume();
     app_present(ctx, current, APP_REDRAW_PAGE);
 }
 
@@ -789,6 +801,16 @@ void app_loop_run(const app_loop_config_t* config) {
         }
         cst836u_touch_t touch = { 0 };
         esp_err_t err = cst836u_read(config->tp, &touch);
+        // 一轮补采两次：主循环被渲染/存储拖长时，短促点击不会落在两次采样之间。
+        // Two extra reads per loop: a short tap cannot fall between samples when rendering or
+        // storage work stretches the iteration.
+        for (int extra = 0; extra < 2; ++extra) {
+            cst836u_touch_t again = { 0 };
+            if (cst836u_read(config->tp, &again) == ESP_OK && again.touched && !touch.touched) {
+                touch = again;
+                err = ESP_OK;
+            }
+        }
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "CST836U read failed: %s", esp_err_to_name(err));
             memset(&touch, 0, sizeof(touch));
@@ -948,7 +970,7 @@ void app_loop_run(const app_loop_config_t* config) {
                         ctx.pressed = false;
                         ctx.released = false;
                         app_present(&ctx, current, APP_REDRAW_PAGE);
-                        finish_lock_resume(&ctx, &last_input_ms);
+                        finish_lock_resume(&ctx, current, &last_input_ms);
                     }
                 } else if (action == UI_POWER_ACTION_RESTART) {
                     power_dialog_open = false;
@@ -1137,7 +1159,7 @@ void app_loop_run(const app_loop_config_t* config) {
                         ctx.pressed = false;
                         ctx.released = false;
                         app_present(&ctx, current, APP_REDRAW_PAGE);
-                        finish_lock_resume(&ctx, &last_input_ms);
+                        finish_lock_resume(&ctx, current, &last_input_ms);
                     } else {
                         power_dialog_open = true;
                         ui_power_dialog_reset(&power_dialog, touch.touched);
@@ -1184,7 +1206,7 @@ void app_loop_run(const app_loop_config_t* config) {
                         // Still the same page; redraw so the lock image does not stay.
                         if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
                         else app_present(&ctx, current, APP_REDRAW_PAGE);
-                        finish_lock_resume(&ctx, &last_input_ms);
+                        finish_lock_resume(&ctx, current, &last_input_ms);
                     }
                 }
             }
@@ -1314,7 +1336,7 @@ void app_loop_run(const app_loop_config_t* config) {
             ctx.pressed = ctx.released = false;
             if (menu_open) present_menu(&ctx, current, menu_leaf, &feedback);
             else app_present(&ctx, current, APP_REDRAW_PAGE);
-            finish_lock_resume(&ctx, &last_input_ms);
+            finish_lock_resume(&ctx, current, &last_input_ms);
         }
         if (menu_open && feedback.updates > 0
             && ctx.now_ms - feedback.last_ms >= UI_SETTLE_IDLE_MS) {

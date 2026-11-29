@@ -107,6 +107,11 @@ unit += function('draw_reader_footer', source)+'\n'
 unit += function('draw_reader_metadata', source)+'\n'
 if separate_footer:
     unit += function('present_reader_footer', source)+'\n'
+    if 'static bool present_reader_metadata(' in source.read_text():
+        # 本夹具隔离顶部，完整上下栏推屏由pico_reader_metadata_present_host_test执行。
+        # Isolate the header here; the complete presenter has its own physical-history regression.
+        unit += 'static bool present_reader_metadata(app_ctx_t *ctx){return present_reader_footer(ctx);}'+'\n'
+
 for name in ['reader_metadata_tick','app_book_status_bar_visible','reader_status_visible']:
     unit += function(name, source)+'\n'
 unit += r'''
@@ -176,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix='reader-metadata-') as temporary:
     work=Path(temporary)
     (work/'epdiy.h').write_text('#pragma once\ntypedef struct{int x,y,width,height;}EpdRect;\n')
     (work/'test.c').write_text(unit)
-    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
+    subprocess.run(['cc','-std=c11','-D_DEFAULT_SOURCE','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
                     *(['-DTEST_SEPARATE_FOOTER'] if separate_footer else []),
                     '-DTEST_RETRY_DUE='+str(1050 if separate_footer else 1700),
                     '-DKIIKO_BOARD_METALIO47='+str(int('metalio47' in str(ROOT))),'-I'+str(work),'-I'+str(ROOT/'main/ui'),str(work/'test.c'),'-o',str(work/'test')],check=True)

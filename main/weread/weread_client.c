@@ -3,7 +3,7 @@
  * WeRead secure HTTPS client with sensitive header stripping and renewal replay.
  */
 // 网络和缓存按体积优化，保留双板原应用分区。/ Optimize network/cache code for size within the original app slots.
-#if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__)
+#if defined(ESP_PLATFORM) && defined(__GNUC__) && !defined(__clang__) && !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
 #pragma GCC optimize ("Os")
 #endif
 #include "weread_client.h"
@@ -12,6 +12,7 @@
 #include "cJSON.h"
 #include "esp_log.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,9 @@
 #if defined(ESP_PLATFORM)
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+__attribute__((weak)) bool epd_display_scan_active(void) { return false; }
 typedef struct { wifi_ps_type_t previous; bool restore; } radio_ps_guard_t;
 static radio_ps_guard_t radio_ps_enter(void) {
     radio_ps_guard_t g = { .previous = WIFI_PS_MIN_MODEM, .restore = false };
@@ -53,17 +57,28 @@ void weread_client_set_radio_awake(bool awake) {
 #else
 void weread_client_set_radio_awake(bool awake) { (void)awake; }
 #endif
+void weread_client_yield_for_display(weread_cancel_fn cancel, void *ctx) {
+#if defined(ESP_PLATFORM)
+    for (unsigned waited = 0; waited < 80 && epd_display_scan_active(); ++waited) {
+        if (weread_client_cancelled() || (cancel && cancel(ctx))) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+#else
+    (void)cancel; (void)ctx;
+#endif
+}
 
-#if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
-#include "esp_http_client.h"
-#include "esp_crt_bundle.h"
-#include <sys/socket.h>
 #if defined(ESP_PLATFORM)
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #else
 #include <pthread.h>
 #endif
+
+#if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include <sys/socket.h>
 #endif
 
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
@@ -146,6 +161,43 @@ void weread_client_set_download_progress(weread_download_progress_fn fn, void *c
 }
 void weread_client_report_download_progress(uint64_t bytes, bool done) {
     if (s_download_progress) s_download_progress(bytes, done, s_download_progress_ctx);
+}
+
+static weread_client_activity_fn_t s_activity_cb;
+static void *s_activity_ctx;
+#if defined(ESP_PLATFORM)
+static portMUX_TYPE s_activity_lock = portMUX_INITIALIZER_UNLOCKED;
+#else
+static pthread_mutex_t s_activity_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+void weread_client_set_activity_cb(weread_client_activity_fn_t cb, void *ctx) {
+#if defined(ESP_PLATFORM)
+    portENTER_CRITICAL(&s_activity_lock);
+    s_activity_cb = cb;
+    s_activity_ctx = ctx;
+    portEXIT_CRITICAL(&s_activity_lock);
+#else
+    pthread_mutex_lock(&s_activity_lock);
+    s_activity_cb = cb;
+    s_activity_ctx = ctx;
+    pthread_mutex_unlock(&s_activity_lock);
+#endif
+}
+static void client_notify_activity(void) {
+    weread_client_activity_fn_t cb;
+    void *ctx;
+#if defined(ESP_PLATFORM)
+    portENTER_CRITICAL(&s_activity_lock);
+    cb = s_activity_cb;
+    ctx = s_activity_ctx;
+    portEXIT_CRITICAL(&s_activity_lock);
+#else
+    pthread_mutex_lock(&s_activity_lock);
+    cb = s_activity_cb;
+    ctx = s_activity_ctx;
+    pthread_mutex_unlock(&s_activity_lock);
+#endif
+    if (cb) cb(ctx);
 }
 
 esp_err_t weread_client_init(void) {
@@ -457,39 +509,53 @@ static uint64_t client_now_ms(void) {
 #endif
 }
 #if defined(ESP_PLATFORM)
-#define HTTP_POOL_IDLE_MS 25000u
-static WR_EXT_BSS struct {
+#define HTTP_POOL_SLOTS 2u
+#define HTTP_POOL_IDLE_MS 40000u
+typedef struct {
     esp_http_client_handle_t client;
     char host[128];
     char peer[48];
     int port;
     uint64_t last_used_ms;
-} s_pool;
-static void http_pool_close(void) {
-    http_lock();
-    esp_http_client_handle_t c = s_pool.client;
-    memset(&s_pool, 0, sizeof(s_pool));
-    http_unlock();
-    if (c) { esp_http_client_close(c); esp_http_client_cleanup(c); }
+} http_pool_slot_t;
+static WR_EXT_BSS http_pool_slot_t s_pool[HTTP_POOL_SLOTS];
+static void http_close_handles(esp_http_client_handle_t *list, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (list[i]) { esp_http_client_close(list[i]); esp_http_client_cleanup(list[i]); }
+    }
 }
-static bool http_pool_peer(const char *host, int port, char peer[48]) {
-    bool ok = false;
-    esp_http_client_handle_t stale = NULL;
-    uint64_t now = client_now_ms();
-    http_lock();
-    if (s_pool.client) {
-        if (now - s_pool.last_used_ms >= HTTP_POOL_IDLE_MS ||
-            esp_http_client_get_state(s_pool.client) < HTTP_STATE_CONNECTED) {
-            stale = s_pool.client;
-            memset(&s_pool, 0, sizeof(s_pool));
-        } else if (s_pool.port == port && !strcasecmp(s_pool.host, host)) {
-            memcpy(peer, s_pool.peer, sizeof(s_pool.peer));
-            ok = true;
+static void http_pool_prune_locked(uint64_t now, esp_http_client_handle_t stale[HTTP_POOL_SLOTS]) {
+    for (size_t i = 0; i < HTTP_POOL_SLOTS; ++i) {
+        if (s_pool[i].client && (now - s_pool[i].last_used_ms >= HTTP_POOL_IDLE_MS ||
+            esp_http_client_get_state(s_pool[i].client) < HTTP_STATE_CONNECTED)) {
+            stale[i] = s_pool[i].client;
+            memset(&s_pool[i], 0, sizeof(s_pool[i]));
         }
     }
+}
+static int http_pool_match_locked(const char *host, int port) {
+    for (size_t i = 0; i < HTTP_POOL_SLOTS; ++i) {
+        if (s_pool[i].client && s_pool[i].port == port && !strcasecmp(s_pool[i].host, host)) return (int)i;
+    }
+    return -1;
+}
+static void http_pool_close(void) {
+    esp_http_client_handle_t doomed[HTTP_POOL_SLOTS] = {0};
+    http_lock();
+    for (size_t i = 0; i < HTTP_POOL_SLOTS; ++i) doomed[i] = s_pool[i].client;
+    memset(&s_pool, 0, sizeof(s_pool));
     http_unlock();
-    if (stale) { esp_http_client_close(stale); esp_http_client_cleanup(stale); }
-    return ok;
+    http_close_handles(doomed, HTTP_POOL_SLOTS);
+}
+static bool http_pool_peer(const char *host, int port, char peer[48]) {
+    esp_http_client_handle_t stale[HTTP_POOL_SLOTS] = {0};
+    http_lock();
+    http_pool_prune_locked(client_now_ms(), stale);
+    int idx = http_pool_match_locked(host, port);
+    if (idx >= 0) memcpy(peer, s_pool[idx].peer, sizeof(s_pool[idx].peer));
+    http_unlock();
+    http_close_handles(stale, HTTP_POOL_SLOTS);
+    return idx >= 0;
 }
 #endif
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
@@ -507,22 +573,18 @@ static bool http_pool_eligible(const char *url) {
 }
 static esp_http_client_handle_t http_pool_take(const char *url, http_poll_t *poll, http_event_handle_cb cb, void *cb_ctx) {
     if (!poll || !http_pool_eligible(url)) return NULL;
-    esp_http_client_handle_t client = NULL, stale = NULL;
-    uint64_t now = client_now_ms();
+    esp_http_client_handle_t client = NULL;
+    esp_http_client_handle_t stale[HTTP_POOL_SLOTS] = {0};
     http_lock();
-    if (s_pool.client) {
-        if (now - s_pool.last_used_ms >= HTTP_POOL_IDLE_MS ||
-            esp_http_client_get_state(s_pool.client) < HTTP_STATE_CONNECTED) {
-            stale = s_pool.client;
-            memset(&s_pool, 0, sizeof(s_pool));
-        } else if (s_pool.port == poll->port && !strcasecmp(s_pool.host, poll->host)) {
-            client = s_pool.client;
-            memcpy(poll->peer, s_pool.peer, sizeof(poll->peer));
-            memset(&s_pool, 0, sizeof(s_pool));
-        }
+    http_pool_prune_locked(client_now_ms(), stale);
+    int idx = http_pool_match_locked(poll->host, poll->port);
+    if (idx >= 0) {
+        client = s_pool[idx].client;
+        memcpy(poll->peer, s_pool[idx].peer, sizeof(poll->peer));
+        memset(&s_pool[idx], 0, sizeof(s_pool[idx]));
     }
     http_unlock();
-    if (stale) { esp_http_client_close(stale); esp_http_client_cleanup(stale); }
+    http_close_handles(stale, HTTP_POOL_SLOTS);
     if (!client) return NULL;
     size_t cap = strlen(poll->path) + (poll->query ? strlen(poll->query) : 0) + 96;
     char *pool_url = wr_alloc(cap);
@@ -554,7 +616,7 @@ static esp_http_client_handle_t http_pool_take(const char *url, http_poll_t *pol
 static void http_pool_put(const char *url, esp_http_client_handle_t client, http_poll_t *poll, bool ok) {
     if (!client) return;
     size_t hlen = poll ? strlen(poll->host) : 0;
-    if (!ok || !poll || !hlen || hlen >= sizeof(s_pool.host) || !http_pool_eligible(url) ||
+    if (!ok || !poll || !hlen || hlen >= sizeof(s_pool[0].host) || !http_pool_eligible(url) ||
         weread_client_cancelled() || esp_http_client_get_state(client) < HTTP_STATE_CONNECTED ||
         !esp_http_client_is_persistent_connection(client) ||
         !esp_http_client_is_complete_data_received(client)) {
@@ -565,13 +627,23 @@ static void http_pool_put(const char *url, esp_http_client_handle_t client, http
     esp_http_client_set_user_data(client, NULL);
     http_lock();
     if (s_active_http == client) s_active_http = NULL;
-    esp_http_client_handle_t evicted = s_pool.client;
-    memset(&s_pool, 0, sizeof(s_pool));
-    s_pool.client = client;
-    memcpy(s_pool.host, poll->host, hlen + 1);
-    memcpy(s_pool.peer, poll->peer, sizeof(s_pool.peer));
-    s_pool.port = poll->port;
-    s_pool.last_used_ms = client_now_ms();
+    int hit = http_pool_match_locked(poll->host, poll->port);
+    size_t pick = 0;
+    if (hit >= 0) {
+        pick = (size_t)hit;
+    } else {
+        for (size_t i = 0; i < HTTP_POOL_SLOTS; ++i) {
+            if (!s_pool[i].client) { pick = i; break; }
+            if (s_pool[i].last_used_ms < s_pool[pick].last_used_ms) pick = i;
+        }
+    }
+    esp_http_client_handle_t evicted = s_pool[pick].client;
+    memset(&s_pool[pick], 0, sizeof(s_pool[pick]));
+    s_pool[pick].client = client;
+    memcpy(s_pool[pick].host, poll->host, hlen + 1);
+    memcpy(s_pool[pick].peer, poll->peer, sizeof(s_pool[pick].peer));
+    s_pool[pick].port = poll->port;
+    s_pool[pick].last_used_ms = client_now_ms();
     http_unlock();
     if (evicted && evicted != client) { esp_http_client_close(evicted); esp_http_client_cleanup(evicted); }
 }
@@ -642,7 +714,12 @@ static esp_err_t weread_client_dispatch_raw(
     } }
     phase[1]=client_now_ms();
     if (s_transport) {
-        return s_transport(url, method, headers, body, out_resp, out_len, out_status, s_transport_user_ctx);
+        int local_status = 0;
+        if (out_status) *out_status = 0;
+        int *status_ptr = out_status ? out_status : &local_status;
+        esp_err_t err = s_transport(url, method, headers, body, out_resp, out_len, status_ptr, s_transport_user_ctx);
+        if (err == ESP_OK || *status_ptr > 0) client_notify_activity();
+        return err;
     }
 
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
@@ -677,7 +754,7 @@ static esp_err_t weread_client_dispatch_raw(
                 .crt_bundle_attach = esp_crt_bundle_attach,
                 .disable_auto_redirect = true,
                 .keep_alive_enable = true,
-                .buffer_size = 2048,
+                .buffer_size = 4096,
                 .buffer_size_tx = 2048,
             };
             http_poll_config(poll,&config);
@@ -699,17 +776,22 @@ static esp_err_t weread_client_dispatch_raw(
         if(poll)esp_http_client_set_header(client,"Host",http_poll_host(poll));
         http_active(poll?NULL:client);
         err = weread_client_cancelled() ? ESP_ERR_INVALID_STATE : http_poll_open(client, (int)body_len,poll);
+        if (err == ESP_OK && !reused) client_notify_activity();
         phase[3]=client_now_ms();
         size_t sent = 0;
         while (err == ESP_OK && sent < body_len) {
             int n = http_poll_write(client, body + sent, (int)(body_len - sent),poll);
             if (n <= 0) { err = http_poll_error(poll,ESP_FAIL); break; }
             sent += (size_t)n;
+            client_notify_activity();
         }
-        if (err == ESP_OK && http_poll_headers(client,poll) < 0) err = http_poll_error(poll,ESP_FAIL);
+        if (err == ESP_OK) {
+            if (http_poll_headers(client,poll) < 0) err = http_poll_error(poll,ESP_FAIL);
+            else client_notify_activity();
+        }
         phase[4]=client_now_ms();
 #if defined(ESP_PLATFORM)
-        if (reused && err != ESP_OK && err != ESP_ERR_INVALID_STATE && err != ESP_ERR_TIMEOUT && !weread_client_cancelled()) {
+        if (reused && err != ESP_OK && err != ESP_ERR_INVALID_STATE && !weread_client_cancelled()) {
             http_cleanup(client); client = NULL; reused = false; continue;
         }
 #endif
@@ -717,30 +799,37 @@ static esp_err_t weread_client_dispatch_raw(
     }
     if (out_status) *out_status = esp_http_client_get_status_code(client);
     const size_t limit = 2u * 1024u * 1024u;
-    size_t used = 0, capacity = 4096;
-    char *buffer = err == ESP_OK ? wr_alloc(capacity + 1) : NULL;
+    int64_t content_len = err == ESP_OK ? esp_http_client_get_content_length(client) : -1;
+    if (err == ESP_OK && content_len > (int64_t)limit) err = ESP_ERR_INVALID_SIZE;
+    size_t used = 0;
+    size_t capacity = (err == ESP_OK && content_len > 0) ? (size_t)content_len : 4096u;
+    char *buffer = err == ESP_OK ? wr_alloc_raw(capacity + 1u) : NULL;
     if (err == ESP_OK && !buffer) err = ESP_ERR_NO_MEM;
-    if (err == ESP_OK && esp_http_client_get_content_length(client) > (int64_t)limit) err = ESP_ERR_INVALID_SIZE;
+    unsigned body_chunks = 0;
     while (err == ESP_OK) {
         if (weread_client_cancelled()) { err = ESP_ERR_INVALID_STATE; break; }
-        char chunk[2048];
-        int n = http_poll_read(client, chunk, sizeof(chunk),poll);
+        weread_client_yield_for_display(NULL, NULL);
+        if (used == capacity) {
+            if (capacity >= limit) { err = ESP_ERR_INVALID_SIZE; break; }
+            size_t next = capacity * 2u;
+            if (next > limit) next = limit;
+            char *larger = wr_realloc(buffer, next + 1u);
+            if (!larger) { err = ESP_ERR_NO_MEM; break; }
+            buffer = larger; capacity = next;
+        }
+        size_t avail = capacity - used;
+        int want = avail > 8192u ? 8192 : (int)avail;
+        int n = http_poll_read(client, buffer + used, want, poll);
         if (n < 0) { err = http_poll_error(poll,ESP_FAIL); break; }
         if (!n) {
             if (!esp_http_client_is_complete_data_received(client)) err = ESP_ERR_INVALID_RESPONSE;
             break;
         }
-        if ((size_t)n > limit - used) { err = ESP_ERR_INVALID_SIZE; break; }
-        if (used + (size_t)n > capacity) {
-            size_t next = capacity * 2;
-            if (next > limit) next = limit;
-            char *larger = wr_realloc(buffer, next + 1);
-            if (!larger) { err = ESP_ERR_NO_MEM; break; }
-            buffer = larger; capacity = next;
-        }
-        memcpy(buffer + used, chunk, (size_t)n); used += (size_t)n;
+        used += (size_t)n;
+        if (!(body_chunks++ & 7u)) client_notify_activity();
     }
     if (err == ESP_OK) {
+        client_notify_activity();
         buffer[used] = 0;
         if (out_resp && capacity > used + 4096u) {
             char *shrunk = wr_realloc(buffer, used + 1);
@@ -930,7 +1019,7 @@ static esp_err_t weread_client_request_internal(
                 if (!s_background && revoked && renew_err == ESP_ERR_INVALID_STATE) {
                     {
                         WR_GUARD;
-                        weread_auth_clear_session();
+                        (void)weread_auth_mark_expired();
                     }
 #if defined(ESP_PLATFORM)
                     http_pool_close();
@@ -941,11 +1030,11 @@ static esp_err_t weread_client_request_internal(
                 return renew_err;
             }
         } else {
-            // Already replayed once and still expired -> abort loop, clear session on revocation
-            if (!s_background && revoked) {
+            // Already replayed once and still expired -> abort loop, mark expired
+            if (!s_background && session_code == WEREAD_AUTH_ERRCODE_EXPIRED) {
                 {
                     WR_GUARD;
-                    weread_auth_clear_session();
+                    (void)weread_auth_mark_expired();
                 }
 #if defined(ESP_PLATFORM)
                 http_pool_close();
@@ -987,15 +1076,16 @@ esp_err_t weread_client_request(
 typedef struct { char headers[4096];weread_client_identity_t identity; } request_snapshot_t;
 static bool identity_matches(const weread_client_identity_t *identity) {
     const weread_auth_session_t *session=weread_auth_get_current_session();
-    return session&&!strcmp(identity->root,weread_auth_get_storage_root())&&!strcmp(identity->vid,session->vid)&&
-        !strcmp(identity->token,session->access_token)&&!strcmp(identity->refresh,session->refresh_token)&&
-        !strcmp(identity->device,session->device_id)&&!strcmp(identity->install,session->install_id);
+    return weread_auth_is_authenticated() && session && !strcmp(identity->root, weread_auth_get_storage_root()) &&
+        !strcmp(identity->vid, session->vid) &&
+        !strcmp(identity->token, session->access_token) && !strcmp(identity->refresh, session->refresh_token) &&
+        !strcmp(identity->device, session->device_id) && !strcmp(identity->install, session->install_id);
 }
 bool weread_client_identity_get(weread_client_identity_t *out) { WR_GUARD;
     if(!out)return false;
     memset(out,0,sizeof(*out));
     const weread_auth_session_t *s=weread_auth_get_current_session();
-    return s&&wr_copy(out->root,sizeof(out->root),weread_auth_get_storage_root())&&wr_copy(out->vid,sizeof(out->vid),s->vid)&&
+    return weread_auth_is_authenticated()&&s&&wr_copy(out->root,sizeof(out->root),weread_auth_get_storage_root())&&wr_copy(out->vid,sizeof(out->vid),s->vid)&&
         wr_copy(out->token,sizeof(out->token),s->access_token)&&wr_copy(out->refresh,sizeof(out->refresh),s->refresh_token)&&
         wr_copy(out->device,sizeof(out->device),s->device_id)&&wr_copy(out->install,sizeof(out->install),s->install_id);
 }
@@ -1025,25 +1115,59 @@ static esp_err_t request_captured(const char *url, const char *method,
         // 网络只使用拥有的凭据；本地读取和保存不等待后台HTTP。/ Transport owns its credentials so local reads/saves do not wait for background HTTP.
         err = weread_client_dispatch_raw(url, method, snapshot->headers, body, &response, &bytes, &status, true);
         int session_code = err == ESP_OK ? classify_session_code(response, bytes) : 0;
-        if (!attempt && allow_timeout_renew && err == ESP_OK && !weread_client_cancelled() &&
-            !is_auth_endpoint && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT) {
+        bool fg_bound = !s_background && expected != NULL;
+        bool renew_timeout = allow_timeout_renew && session_code == WEREAD_AUTH_ERRCODE_TIMEOUT;
+        bool renew_fg_auth = fg_bound && (session_code == WEREAD_AUTH_ERRCODE_EXPIRED ||
+            (allow_timeout_renew && status == 401));
+        bool renew_bg_401 = expected != NULL && allow_timeout_renew && status == 401 &&
+            session_code != WEREAD_AUTH_ERRCODE_EXPIRED;
+        if (err == ESP_OK && !weread_client_cancelled() && !is_auth_endpoint &&
+            (renew_timeout || renew_fg_auth || renew_bg_401)) {
             {
                 WR_GUARD;
                 if (!identity_matches(&snapshot->identity)) { free(response); return ESP_ERR_INVALID_STATE; }
             }
-            esp_err_t renew_err = weread_auth_renew_session(NULL);
-            if (renew_err != ESP_OK) { free(response); return renew_err; }
-            {
-                WR_GUARD;
-                const weread_auth_session_t *live = weread_auth_get_current_session();
-                if (!live || strcmp(snapshot->identity.root, weread_auth_get_storage_root()) ||
-                    strcmp(snapshot->identity.vid, live->vid) || strcmp(snapshot->identity.device, live->device_id) ||
-                    !weread_client_identity_get(&snapshot->identity)) {
-                    free(response); return ESP_ERR_INVALID_STATE;
+            if (!attempt) {
+                esp_err_t renew_err = weread_auth_renew_session(NULL);
+                if (renew_err != ESP_OK) {
+                    if (fg_bound && session_code == WEREAD_AUTH_ERRCODE_EXPIRED &&
+                        renew_err == ESP_ERR_INVALID_STATE) {
+                        {
+                            WR_GUARD;
+                            (void)weread_auth_mark_expired();
+                        }
+#if defined(ESP_PLATFORM)
+                        http_pool_close();
+#endif
+                    }
+                    free(response);
+                    return renew_err;
                 }
-                if (expected) *expected = snapshot->identity;
+                {
+                    WR_GUARD;
+                    const weread_auth_session_t *live = weread_auth_get_current_session();
+                    if (!live || strcmp(snapshot->identity.root, weread_auth_get_storage_root()) ||
+                        strcmp(snapshot->identity.vid, live->vid) || strcmp(snapshot->identity.device, live->device_id) ||
+                        !weread_client_identity_get(&snapshot->identity)) {
+                        free(response); return ESP_ERR_INVALID_STATE;
+                    }
+                    if (expected) *expected = snapshot->identity;
+                }
+                continue;
             }
-            continue;
+            if (fg_bound) {
+                if (session_code == WEREAD_AUTH_ERRCODE_EXPIRED) {
+                    {
+                        WR_GUARD;
+                        (void)weread_auth_mark_expired();
+                    }
+#if defined(ESP_PLATFORM)
+                    http_pool_close();
+#endif
+                }
+                free(response);
+                return ESP_FAIL;
+            }
         }
         break;
     }
@@ -1144,7 +1268,8 @@ static esp_err_t download_event(esp_http_client_event_t *event) {
     return ESP_OK;
 }
 static esp_err_t download_raw(const char *url, const char *headers, FILE *file, wr_dl_sink_t *sink, size_t limit,
-    weread_cancel_fn cancel, void *ctx, weread_download_info_t *info, char **redirect) {
+    weread_cancel_fn cancel, void *ctx, weread_download_info_t *info, char **redirect, bool *may_be_json) {
+    *may_be_json = false;
     http_poll_t *poll __attribute__((cleanup(wr_release)))=NULL;
     esp_err_t prepared=http_poll_prepare(url,s_polling,cancel,ctx,&poll);
     if(prepared!=ESP_OK)return prepared;
@@ -1173,7 +1298,7 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
             esp_http_client_config_t cfg = {.url = url, .timeout_ms = request_timeout_ms(url),
                 .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
                 .keep_alive_enable = true,
-                .buffer_size = 2048, .buffer_size_tx = 2048,
+                .buffer_size = 4096, .buffer_size_tx = 2048,
                 .event_handler = download_event, .user_data = &event};
             http_poll_config(poll,&cfg);
             client = esp_http_client_init(&cfg);
@@ -1184,9 +1309,13 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
         if(poll)esp_http_client_set_header(client,"Host",http_poll_host(poll));
         http_active(poll?NULL:client);
         err = cancel && cancel(ctx) ? ESP_ERR_INVALID_STATE : http_poll_open(client,0,poll);
-        if (err == ESP_OK && http_poll_headers(client,poll) < 0) err = http_poll_error(poll,ESP_FAIL);
+        if (err == ESP_OK && !reused) client_notify_activity();
+        if (err == ESP_OK) {
+            if (http_poll_headers(client,poll) < 0) err = http_poll_error(poll,ESP_FAIL);
+            else client_notify_activity();
+        }
 #if defined(ESP_PLATFORM)
-        if (reused && err != ESP_OK && err != ESP_ERR_INVALID_STATE && err != ESP_ERR_TIMEOUT && !(cancel && cancel(ctx))) {
+        if (reused && err != ESP_OK && err != ESP_ERR_INVALID_STATE && !(cancel && cancel(ctx))) {
             http_cleanup(client); client = NULL; reused = false; continue;
         }
 #endif
@@ -1205,6 +1334,7 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
     unsigned chunks = 0;
     while (err == ESP_OK) {
         if (cancel && cancel(ctx)) { err = ESP_ERR_INVALID_STATE; break; }
+        weread_client_yield_for_display(cancel, ctx);
         int n = http_poll_read(client, buffer, (int)chunk_cap, poll);
         if (n < 0) { err = http_poll_error(poll,ESP_FAIL); break; }
         if (!n) {
@@ -1212,14 +1342,24 @@ static esp_err_t download_raw(const char *url, const char *headers, FILE *file, 
             break;
         }
         if ((size_t)n > limit - info->bytes) { err = ESP_ERR_INVALID_SIZE; break; }
+        if (!info->bytes && n > 0) {
+            int j = 0;
+            while (j < n && isspace((unsigned char)buffer[j])) ++j;
+            *may_be_json = (j == n || buffer[j] == '{' || buffer[j] == '[');
+        }
+        weread_client_yield_for_display(cancel, ctx);
         if (sink) {
             esp_err_t werr = dl_sink_write(sink, buffer, (size_t)n);
             if (werr != ESP_OK) { err = werr; break; }
         } else if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n) { err = ESP_FAIL; break; }
         info->bytes += (size_t)n;
         // 每4块（32KiB）推进一次跨线程进度，节流避免逐块同步。/ Advance cross-thread progress every4 chunks (32KiB), keeping per-chunk sync cheap.
-        if (!(++chunks & 3u)) weread_client_report_download_progress(info->bytes, false);
+        if (!(++chunks & 3u)) {
+            weread_client_report_download_progress(info->bytes, false);
+            client_notify_activity();
+        }
     }
+    if (err == ESP_OK) client_notify_activity();
 #if defined(ESP_PLATFORM)
     if (err != ESP_OK) {
         int tls=0,flags=0;(void)esp_http_client_get_and_clear_last_tls_error(client,&tls,&flags);
@@ -1255,9 +1395,13 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
         if (!headers || !hdr_ok) return ESP_ERR_NO_MEM;
         char *next __attribute__((cleanup(wr_release))) = NULL;
         esp_err_t err;
-        if (s_download_transport && file) err = s_download_transport(current, headers, file, limit, cancel, ctx, info, s_download_ctx);
+        bool may_be_json = true;
+        if (s_download_transport && file) {
+            err = s_download_transport(current, headers, file, limit, cancel, ctx, info, s_download_ctx);
+            if (err == ESP_OK || info->status > 0 || info->bytes > 0) client_notify_activity();
+        }
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
-        else err = download_raw(current, headers, file, sink, limit, cancel, ctx, info, &next);
+        else err = download_raw(current, headers, file, sink, limit, cancel, ctx, info, &next, &may_be_json);
 #else
         else err = ESP_ERR_INVALID_STATE;
 #endif
@@ -1275,13 +1419,15 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
             continue;
         }
         int code = 0;
-        if (sink && !sink->spill) {
-            if (sink->len <= 4096 && sink->buf) code = classify_session_code((const char *)sink->buf, sink->len);
-        } else if (active_file && info->bytes <= 4096 && !fseek(active_file, 0, SEEK_SET)) {
-            char *text __attribute__((cleanup(wr_release)))=wr_alloc(4097);
-            if(!text)return ESP_ERR_NO_MEM;
-            size_t n = fread(text, 1, 4096, active_file); text[n] = 0;
-            code = classify_session_code(text, n);
+        if (may_be_json) {
+            if (sink && !sink->spill) {
+                if (sink->len <= 4096 && sink->buf) code = classify_session_code((const char *)sink->buf, sink->len);
+            } else if (active_file && info->bytes <= 4096 && !fseek(active_file, 0, SEEK_SET)) {
+                char *text __attribute__((cleanup(wr_release)))=wr_alloc(4097);
+                if(!text)return ESP_ERR_NO_MEM;
+                size_t n = fread(text, 1, 4096, active_file); text[n] = 0;
+                code = classify_session_code(text, n);
+            }
         }
         bool revoked = is_revocation_code(code);
         if (!weread_client_is_trusted_url(current) ||
@@ -1293,8 +1439,8 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
         }
         if (s_background && code != WEREAD_AUTH_ERRCODE_TIMEOUT) return ESP_ERR_INVALID_RESPONSE;
         if (attempt || (cancel && cancel(ctx))) {
-            if (attempt && revoked && !s_background) {
-                { WR_GUARD; weread_auth_clear_session(); }
+            if (attempt && code == -2013 && !s_background) {
+                { WR_GUARD; (void)weread_auth_mark_expired(); }
 #if defined(ESP_PLATFORM)
                 http_pool_close();
 #endif
@@ -1303,8 +1449,8 @@ static esp_err_t download_core(const char *url, FILE *file, wr_dl_sink_t *sink, 
         }
         err = weread_auth_renew_session(NULL);
         if (err != ESP_OK) {
-            if (!s_background && revoked && err == ESP_ERR_INVALID_STATE) {
-                { WR_GUARD; weread_auth_clear_session(); }
+            if (code == WEREAD_AUTH_ERRCODE_EXPIRED && !s_background && err == ESP_ERR_INVALID_STATE) {
+                { WR_GUARD; (void)weread_auth_mark_expired(); }
 #if defined(ESP_PLATFORM)
                 http_pool_close();
 #endif

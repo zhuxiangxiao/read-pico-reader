@@ -8,8 +8,8 @@
  *       保留原始48相表及扫描/节拍下限。
  * English: S31 uses eight bands, one per tick: 55 ticks with the default full 48
  *          phases (44 for the trimmed 37), retaining scan timing and minimum pacing.
- * 普通文字单带整轮提交；阅读专用水波纹用8带，尾部两带同时启动，22相共28拍。
- * Ordinary text batches a single band; reader-only ripple uses eight bands with the final pair launched together, totaling28 ticks for22 phases.
+ * 用户2026-11-20：阅读水波纹每三拍启动一带，末两带同拍；普通/主页节奏保持。
+ * User2026-11-20: reader ripple launches every three ticks, pairing its final two bands; ordinary/main pacing remains.
  * 保留每个像素的完整有效驱动、准备相与尾相；主页及侧滑仍按原节拍逐带启动。
  * Retain every pixel's complete active, setup and tail phases; main pages and edge-back retain their original stagger schedule.
  */
@@ -305,7 +305,7 @@ static int text_leading_holds(const EpdWaveformPhases* gl, const EpdiyHighlevelS
 
 static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
     e0470_turn_dir_t dir, const EpdWaveform* waveform, unsigned band_count,
-    bool compact, bool text_skip, bool paired_tail) {
+    bool compact, bool text_skip, bool paired_tail, unsigned launch_ticks) {
     if (hl == NULL) return EPD_DRAW_NO_PHASES_AVAILABLE;
     if (band_count < (compact ? 1u : 2u) || band_count > TURN_BANDS_MAX) return EPD_DRAW_INVALID_CROP;
     if (dir > E0470_TURN_BTT) dir = E0470_TURN_RTL;
@@ -319,7 +319,7 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
     const int nphase = gl->phases;
     // 紧凑模式供阅读和快速主页共用；仅提前后续条带的启动，不跳过每个像素的任何相位。
     // Reading and fast main pages share compact launches; start later bands sooner without skipping any pixel phase.
-    const int launch_step = compact ? 1 : (nphase + bands - 2) / (bands - 1);
+    const int launch_step = compact ? (int)launch_ticks : (nphase + bands - 2) / (bands - 1);
     // 阅读末两带共用启动时刻，避免最后一窄带独自拖尾；每带仍输出全部相位。
     // Reader's final pair shares a launch, avoiding an isolated narrow tail while retaining every phase per band.
     const int last_launch = bands - 1 - (paired_tail && bands > 1 ? 1 : 0);
@@ -356,7 +356,21 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
     if (assigned != bands) return EPD_DRAW_INVALID_CROP;
 
     if (!build_luts(gl)) return EPD_DRAW_NO_PHASES_AVAILABLE;
+    // 将当拍活跃条带 LUT（最多 8×1 KiB）瞬态缓存在内部 SRAM，消除扫屏时对 PSRAM 的随机查表争用。
+    // Cache active band LUTs (up to 8x1 KiB) transiently in internal SRAM to eliminate PSRAM LUT contention during scans.
+    uint8_t (*iram_lut)[1024] = NULL;
+    const uint8_t* tick_lut_ptr[TURN_PHASE_CAP];
+    (void)tick_lut_ptr;
+#ifdef ESP_PLATFORM
+    if (bands <= 8 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= (size_t)bands * 1024u + 16384u) {
+        iram_lut = heap_caps_aligned_alloc(16, (size_t)bands * 1024u, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     epd_poweron();
+    epd_display_scan_begin();
+#else
+    epd_poweron();
+#endif
 
     const int64_t t_all = esp_timer_get_time();
     const int64_t t_gen = esp_timer_get_time();
@@ -376,6 +390,7 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
         if (line_ph) memset(s_line_phase, -1, (size_t)fb_h);
 
         bool any = false;
+        int iram_slots = 0;
         for (int band = 0; band < bands; band++) {
             const int launch = band > last_launch ? last_launch : band;
             const int phase = tick - launch * launch_step;
@@ -384,6 +399,16 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
             const int b = s_band1[band];
             if (a >= b) continue;
             s_band_phase[band] = (int8_t)phase;
+            if (iram_lut) {
+                bool seen = false;
+                for (int prev = 0; prev < band; prev++) {
+                    if (s_band_phase[prev] == phase) { seen = true; break; }
+                }
+                if (!seen) {
+                    memcpy(iram_lut[iram_slots], s_lut[phase], 1024);
+                    tick_lut_ptr[phase] = iram_lut[iram_slots++];
+                }
+            }
             if (line_ph) {
                 memset(hl->dirty_lines + a, 1, (size_t)(b - a));
                 memset(s_line_phase + a, (int)(int8_t)phase, (size_t)(b - a));
@@ -394,16 +419,17 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
         }
         if (!any) continue;
 
+        const uint8_t* const* luts = iram_lut ? tick_lut_ptr : s_lut_ptr;
         if (line_ph) {
             int xs = phys.x & ~1;
             int xe = (phys.x + phys.width + 1) & ~1;
             if (xe > xs) {
                 memset(hl->dirty_columns + xs / 2, 0xFF, (size_t)((xe - xs) / 2));
             }
-            epd_set_line_phase_luts(s_lut_ptr, s_line_phase);
+            epd_set_line_phase_luts(luts, s_line_phase);
         } else {
             memset(hl->dirty_lines + y0, 1, (size_t)(y1 - y0));
-            epd_set_col_phase_luts(s_lut_ptr, s_band0, s_band1, s_band_phase, bands);
+            epd_set_col_phase_luts(luts, s_band0, s_band1, s_band_phase, bands);
         }
 
         const int64_t t_draw = esp_timer_get_time();
@@ -425,6 +451,10 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
             esp_rom_delay_us((uint32_t)(s_tick_us - used));
         }
     }
+#ifdef ESP_PLATFORM
+    epd_display_scan_end();
+    heap_caps_free(iram_lut);
+#endif
 
     // 扫描失败时屏幕可能停在中间相位，保留旧帧基准给调用方恢复。
     // A failed scan may leave intermediate pixels; keep the old baseline for caller recovery.
@@ -445,22 +475,28 @@ static enum EpdDrawError page_turn_run(EpdiyHighlevelState* hl, EpdRect area,
 }
 
 enum EpdDrawError e0470_page_turn(EpdiyHighlevelState* hl, EpdRect area, e0470_turn_dir_t dir) {
-    return page_turn_run(hl, area, dir, &E0470_WAVEFORM, TURN_DEFAULT_BANDS, true, false, false);
+    return page_turn_run(hl, area, dir, &E0470_WAVEFORM, TURN_DEFAULT_BANDS, true, false, false, 1);
 }
 
 enum EpdDrawError e0470_page_turn_with_waveform(EpdiyHighlevelState* hl, EpdRect area,
     e0470_turn_dir_t dir, const EpdWaveform* waveform, unsigned band_count) {
-    return page_turn_run(hl, area, dir, waveform, band_count, false, false, false);
+    return page_turn_run(hl, area, dir, waveform, band_count, false, false, false, 1);
 }
 
 enum EpdDrawError e0470_page_turn_with_waveform_compact(EpdiyHighlevelState* hl, EpdRect area,
     e0470_turn_dir_t dir, const EpdWaveform* waveform, unsigned band_count) {
-    return page_turn_run(hl, area, dir, waveform, band_count, true, false, false);
+    return page_turn_run(hl, area, dir, waveform, band_count, true, false, false, 1);
 }
 
 enum EpdDrawError e0470_reader_ripple_with_waveform(EpdiyHighlevelState* hl, EpdRect area,
     e0470_turn_dir_t dir, const EpdWaveform* waveform, unsigned band_count) {
-    return page_turn_run(hl, area, dir, waveform, band_count, true, false, true);
+    return page_turn_run(hl, area, dir, waveform, band_count, true, false, true, 1);
+}
+
+enum EpdDrawError e0470_reader_ripple_with_waveform_timed(EpdiyHighlevelState* hl, EpdRect area,
+    e0470_turn_dir_t dir, const EpdWaveform* waveform, unsigned band_count, unsigned launch_ticks) {
+    if(launch_ticks<1 || launch_ticks>8)return EPD_DRAW_INVALID_CROP;
+    return page_turn_run(hl, area, dir, waveform, band_count, true, false, true, launch_ticks);
 }
 
 static enum EpdDrawError text_turn(EpdiyHighlevelState* hl, EpdRect area,

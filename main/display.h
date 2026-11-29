@@ -115,6 +115,15 @@ enum EpdDrawError update_display_from_white_with(
 enum EpdDrawError update_display_white(EpdiyHighlevelState* hl);
 enum EpdDrawError update_display_full(EpdiyHighlevelState* hl);
 
+/// DC 恢复：整屏负偏置盲刷，抵消长期单向推白累积的电荷，再整屏 GC16 重画当前页。
+/// / DC recovery: blind full-screen rounds with a negative bias to offset charge accumulated by
+/// one-sided white pushes, then a full GC16 redraw of the current page.
+enum EpdDrawError display_dc_recover(EpdiyHighlevelState* hl);
+/// 低残影阅读的轻量恢复：净 −30 相，每 15 页一次。/ Light reader recovery: net -30 frames, every 15 turns.
+enum EpdDrawError display_dc_recover_light(EpdiyHighlevelState* hl);
+/// DC 平衡反向：净正偏置，抵消反向累积的电荷；一次反向为正向的 1/3。
+/// Reverse DC balance: a net positive bias to cancel charge accumulated the other way; one run is a third of a forward run.
+enum EpdDrawError display_dc_recover_reverse(EpdiyHighlevelState* hl);
 /// 面板修复：不看 framebuffer 的整屏盲刷，专治刷新中途断电留下的条纹。
 /// Panel repair: a blind full-screen drive that ignores the framebuffer, for the stripes a power
 /// cut in the middle of a refresh leaves behind.
@@ -192,6 +201,8 @@ int display_pclk_mhz(void);
 void guard_draw_result(EpdiyHighlevelState* hl, enum EpdDrawError result);
 
 #if !KIIKO_BOARD_METALIO47
+/// 低残影模式：阅读期间保持EPD高压轨常开。/ Low-ghost mode: hold the EPD HV rails while reading.
+void display_set_rail_hold(bool held);
 /// PICO 阅读分区独立提交，防止对齐跨过正文和信息栏的边界。/ Present Pico reader regions without aligning into neighboring chrome.
 enum EpdDrawError update_display_reader_area(EpdiyHighlevelState *hl,
     const EpdWaveform *wave, enum EpdDrawMode mode, EpdRect area, bool full);

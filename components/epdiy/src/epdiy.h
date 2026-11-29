@@ -545,6 +545,9 @@ enum EpdDrawError epd_draw_base(
 enum EpdDrawError epd_draw_base_from_phase(EpdRect area,const uint8_t* data,EpdRect crop,
     enum EpdDrawMode mode,int temperature,const bool* lines,const uint8_t* columns,
     const EpdWaveform* waveform,int first_phase);
+void epd_display_scan_begin(void);
+void epd_display_scan_end(void);
+bool epd_display_scan_active(void);
 #endif
 
 /// 下一次扫描按行选择相位 LUT；负相位表示该行保持。/ Select a phase LUT by line for the next scan; negative phases hold.
@@ -570,6 +573,14 @@ void epd_set_leading_skip(bool enable);
 
 /** 最近一次 `epd_draw_base` 因上面的优化跳过的相位数。 */
 int epd_last_leading_skip(void);
+
+/**
+ * 开机以来经 `epd_draw_base` 发出的扫描次数、实际扫描帧数与跳过的前导相位累计。只增不减，
+ * 调用方取前后两次的差值。仅 Pico 实现。
+ * Cumulative scans, scanned frames and skipped leading phases issued through `epd_draw_base`
+ * since boot. Monotonic; callers diff two samples. Implemented on Pico only.
+ */
+void epd_scan_totals(uint32_t* scans, uint32_t* frames, uint32_t* skipped);
 
 /**
  * 每帧开扫前先算好的行数（LCD 输出路径）。这是帧间空档的主要来源，行队列只要跑在

@@ -80,12 +80,14 @@ typedef struct {
 } rescue_record_t;
 _Static_assert(sizeof(rescue_record_t)<=1280,"bounded rescue record");
 static bool s_rescue_choice;
-#if defined(ESP_PLATFORM)
-static bool s_rescue_known_empty;
-#endif
+static bool s_rescue_empty_known;
+static uint8_t s_rescue_empty_card[WEREAD_MEDIA_ID_BYTES];
+static char s_rescue_empty_key[360];
+static inline void rescue_cache_invalidate(void) { s_rescue_empty_known = false; }
 #if !defined(ESP_PLATFORM)
 static weread_progress_rescue_backend_t s_rescue_backend;
 void weread_progress_rescue_backend(const weread_progress_rescue_backend_t *backend){WR_GUARD;
+    rescue_cache_invalidate();
     if(backend)s_rescue_backend=*backend;else memset(&s_rescue_backend,0,sizeof(s_rescue_backend));
 }
 #endif
@@ -151,24 +153,32 @@ static void rescue_retire_legacy_device(void){
     weread_auth_clear_legacy_device_id();
 }
 static esp_err_t rescue_find(const char *id,const uint8_t *card,rescue_record_t *record,unsigned *slot){
-#if defined(ESP_PLATFORM)
-    if(s_rescue_known_empty)return ESP_ERR_NOT_FOUND;
-#endif
+    const weread_auth_session_t *session=weread_auth_get_current_session();
+    const char *root=weread_auth_get_storage_root();
+    char key[sizeof(s_rescue_empty_key)];
+    int klen = (session && root && card)
+        ? snprintf(key, sizeof(key), "%s\n%s\n%s", root, session->vid, session->device_id) : -1;
+    bool have_key = klen > 0 && (size_t)klen < sizeof(key);
+    if (s_rescue_empty_known && have_key &&
+        !memcmp(s_rescue_empty_card, card, sizeof(s_rescue_empty_card)) &&
+        !strcmp(s_rescue_empty_key, key)) {
+        return ESP_ERR_NOT_FOUND;
+    }
     esp_err_t failure=ESP_ERR_NOT_FOUND;
-    bool any_occupied=false;
+    bool all_empty=true;
     for(unsigned i=0;i<2;++i){
         esp_err_t err=rescue_read(i,record);
-        if(err==ESP_OK){
-            any_occupied=true;
-            if(rescue_owner(record,card)&&(!id||!strcmp(record->id,id))){*slot=i;return ESP_OK;}
-        }
-        if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND){any_occupied=true;failure=err;}
+        if(err!=ESP_ERR_NOT_FOUND){all_empty=false;rescue_cache_invalidate();}
+        if(err==ESP_OK&&rescue_owner(record,card)&&(!id||!strcmp(record->id,id))){*slot=i;return ESP_OK;}
+        if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND)failure=err;
     }
-    if(!any_occupied&&failure==ESP_ERR_NOT_FOUND){
-#if defined(ESP_PLATFORM)
-        s_rescue_known_empty=true;
-#endif
+    if (all_empty && failure == ESP_ERR_NOT_FOUND) {
         rescue_retire_legacy_device();
+        if (have_key) {
+            memcpy(s_rescue_empty_key, key, (size_t)klen + 1u);
+            memcpy(s_rescue_empty_card, card, sizeof(s_rescue_empty_card));
+            s_rescue_empty_known = true;
+        }
     }
     return failure;
 }
@@ -180,9 +190,7 @@ static bool rescue_enabled(void){
 #endif
 }
 static esp_err_t rescue_write(unsigned slot,rescue_record_t *record){
-#if defined(ESP_PLATFORM)
-    s_rescue_known_empty=false;
-#endif
+    rescue_cache_invalidate();
     record->magic=0x57525231u;record->size=sizeof(*record);record->crc=rescue_crc(record);
     return rescue_io(slot,record,1);
 }
@@ -207,9 +215,9 @@ static uint32_t prev_disjoint_hour_end(int64_t end_ts,uint32_t sent_rt){
     return (uint32_t)first_hour;
 }
 static esp_err_t load_tf_ex(const char *id,weread_progress_t *out,bool *primary_owned_out);
-static esp_err_t load_tf(const char *id,weread_progress_t *out){return load_tf_ex(id,out,NULL);}
 static esp_err_t save_tf_ex(const char *id,const weread_progress_t *p,bool owner_verified);
-static esp_err_t save_tf(const char *id,const weread_progress_t *p){return save_tf_ex(id,p,false);}
+static inline esp_err_t load_tf(const char *id,weread_progress_t *out){return load_tf_ex(id,out,NULL);}
+static inline esp_err_t save_tf(const char *id,const weread_progress_t *p){return save_tf_ex(id,p,false);}
 
 
 static uint64_t number(const cJSON *o, const char *key) { uint64_t n = 0; wr_uint(o, key, &n); return n; }
@@ -413,7 +421,8 @@ static esp_err_t load_tf_location(const char *id, bool legacy, weread_progress_t
     cJSON_Delete(o);
     // 临时IO或OOM不能用旧副本冒充当前事务。/ Transient I/O and OOM must not turn a stale backup into the current transaction.
     if(err!=ESP_OK&&err!=ESP_ERR_NOT_FOUND&&err!=ESP_ERR_INVALID_RESPONSE&&err!=ESP_ERR_INVALID_SIZE){memset(out,0,sizeof(*out));return err;}
-    if(err==ESP_OK||err==ESP_ERR_NO_MEM){if(err!=ESP_OK)memset(out,0,sizeof(*out));return err;}
+    if(err==ESP_OK)return ESP_OK;
+    if(err==ESP_ERR_NO_MEM){memset(out,0,sizeof(*out));return err;}
     // 主文件缺失/损坏时优先本账号事务副本；明确切换账号时优先该账号归档。/ Prefer the same-owner transaction backup after interrupted commits, and owner archives after an explicit account switch.
     for(unsigned pass=0;pass<2;++pass){
         bool archive=pass? !foreign_valid:foreign_valid;
@@ -497,7 +506,7 @@ static bool progress_entry_is_unread(const cJSON *r, const cJSON *book_item, boo
     if (book_item && cJSON_IsNull(book_item)) return true;
     const cJSON *obj = book_item ? book_item : r;
     if (!cJSON_IsObject(obj)) return false;
-    if (!obj->child) return allow_empty_object;
+    if (!obj->child) return allow_empty_object && book_item != NULL;
     const cJSON *cu = cJSON_GetObjectItemCaseSensitive(obj, "chapterUid");
     if (cJSON_IsNumber(cu) && cu->valuedouble < 0) return true;
     const cJSON *pr = cJSON_GetObjectItemCaseSensitive(obj, "progress");
@@ -930,30 +939,42 @@ esp_err_t weread_progress_report(const char *id,bool force,uint64_t now){WR_GUAR
     weread_progress_t p;esp_err_t err=weread_progress_load(id,&p);
     return err==ESP_OK?report_saved(id,&p,force,now):err;
 }
-static esp_err_t store_sample_core(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted,
-    const weread_progress_t *preloaded,esp_err_t preloaded_err,bool use_preloaded,bool rescue_absent,bool owner_verified){WR_GUARD;
+static esp_err_t apply_progress_delta(weread_progress_t *dst, const weread_progress_t *delta, bool moved,
+    bool bound, uint32_t version, const char *id, uint64_t timestamp) {
+    if (moved) {
+        if (!delta->chapter_uid || delta->progress > 100 || !memchr(delta->summary, 0, sizeof(delta->summary))) return ESP_ERR_INVALID_ARG;
+        dst->chapter_uid = delta->chapter_uid;
+        dst->chapter_index = delta->chapter_index;
+        dst->chapter_offset = delta->chapter_offset;
+        dst->progress = delta->progress;
+        wr_display_copy(dst->summary, sizeof(dst->summary), delta->summary);
+        dst->position_pending = true;
+        dst->time_pending = (dst->overflow_time > 0);
+        uint32_t v = bound ? version : weread_shelf_book_version(id);
+        if (bound || v) dst->book_version = v;
+        dst->pending_pages = delta->pending_pages > UINT32_MAX - dst->pending_pages
+            ? UINT32_MAX : dst->pending_pages + delta->pending_pages;
+    }
+    dst->reading_time = delta->reading_time > UINT32_MAX - dst->reading_time
+        ? UINT32_MAX : dst->reading_time + delta->reading_time;
+    if (moved || delta->reading_time) {
+        dst->updated_at = timestamp;
+        dst->dirty = true;
+        dst->revision = next_revision(dst->revision);
+    }
+    return ESP_OK;
+}
+static esp_err_t store_sample(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted){WR_GUARD;
     if(!sample||!noted||timestamp>9007199254740991ULL)return ESP_ERR_INVALID_ARG;
     *noted=false;
     weread_progress_t *p __attribute__((cleanup(wr_release)))=wr_alloc(sizeof(*p));
     if(!p)return ESP_ERR_NO_MEM;
-    esp_err_t err=ESP_OK;
-    if(use_preloaded){err=preloaded_err;if(err==ESP_OK&&preloaded)*p=*preloaded;else memset(p,0,sizeof(*p));}
-    else err=weread_progress_load(id,p);
-    if(err!=ESP_OK&&(!moved||err!=ESP_ERR_NOT_FOUND))return err;
-    if(moved){
-        if(!sample->chapter_uid||sample->progress>100||!memchr(sample->summary,0,sizeof(sample->summary)))return ESP_ERR_INVALID_ARG;
-        p->chapter_uid=sample->chapter_uid;p->chapter_index=sample->chapter_index;p->chapter_offset=sample->chapter_offset;p->progress=sample->progress;
-        wr_display_copy(p->summary,sizeof(p->summary),sample->summary);p->position_pending=true;p->time_pending=(p->overflow_time>0);
-        uint32_t version=bound?content_version:weread_shelf_book_version(id);if(bound||version)p->book_version=version;
-        p->pending_pages=sample->pending_pages>UINT32_MAX-p->pending_pages?UINT32_MAX:p->pending_pages+sample->pending_pages;
-    }
-    p->reading_time=sample->reading_time>UINT32_MAX-p->reading_time?UINT32_MAX:p->reading_time+sample->reading_time;
-    if(moved||sample->reading_time){p->updated_at=timestamp;p->dirty=true;p->revision=next_revision(p->revision);err=save_ex(id,p,rescue_absent,owner_verified);if(err!=ESP_OK)return err;}
+    esp_err_t err=weread_progress_load(id,p);if(err!=ESP_OK&&(!moved||err!=ESP_ERR_NOT_FOUND))return err;
+    err=apply_progress_delta(p,sample,moved,bound,content_version,id,timestamp);
+    if(err!=ESP_OK)return err;
+    if(moved||sample->reading_time){err=save(id,p);if(err!=ESP_OK)return err;}
     *noted=true;*sample=*p;
     return ESP_OK;
-}
-static esp_err_t store_sample(const char *id,weread_progress_t *sample,bool moved,bool bound,uint32_t content_version,uint64_t timestamp,bool *noted){
-    return store_sample_core(id,sample,moved,bound,content_version,timestamp,noted,NULL,ESP_OK,false,false,false);
 }
 esp_err_t weread_progress_store(const char *id,weread_progress_t *sample,bool moved,uint64_t timestamp,bool *noted){
     return store_sample(id,sample,moved,false,0,timestamp,noted);
@@ -973,24 +994,30 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
     if(!w)return ESP_ERR_NO_MEM;
     w->delta=*sample;
     unsigned slot=0;esp_err_t found=rescue_find(id,captured,&w->record,&slot);
-    bool rescue_absent=found==ESP_ERR_NOT_FOUND;
-    bool primary_owned=false;
-    esp_err_t loaded=ESP_ERR_NOT_FOUND;
-    if(found==ESP_OK){w->old=w->record.desired;loaded=ESP_OK;}
-    else if(rescue_absent)loaded=load_tf_ex(id,&w->old,&primary_owned);
-    else loaded=found;
-    esp_err_t err=present
-        ?(rescue_absent
-            ?store_sample_core(id,sample,moved,true,version,timestamp,noted,&w->old,loaded,true,true,primary_owned)
-            :store_sample(id,sample,moved,true,version,timestamp,noted))
-        :ESP_ERR_INVALID_STATE;
-    if(err==ESP_OK){
-        if(!rescue_absent&&rescue_find(id,captured,&w->record,&slot)==ESP_OK)*rescued=true;
-        return ESP_OK;
-    }
-    if(!rescue_enabled()||(!moved&&!w->delta.reading_time))return err;
-    if(found!=ESP_OK){
-        if(!rescue_absent)return found;
+    if(found==ESP_OK){
+        esp_err_t err=present?store_sample(id,sample,moved,true,version,timestamp,noted):ESP_ERR_INVALID_STATE;
+        if(err==ESP_OK){
+            if(rescue_find(id,captured,&w->record,&slot)==ESP_OK)*rescued=true;
+            return ESP_OK;
+        }
+        if(!moved&&!w->delta.reading_time)return err;
+        w->old=w->record.desired;
+    }else if(found!=ESP_ERR_NOT_FOUND){
+        return (!present&&!moved&&!w->delta.reading_time)?ESP_ERR_INVALID_STATE:found;
+    }else{
+        esp_err_t loaded=ESP_ERR_INVALID_STATE,err=ESP_ERR_INVALID_STATE;
+        if(present){
+            bool primary_owned=false;
+            loaded=load_tf_ex(id,&w->old,&primary_owned);
+            if(loaded==ESP_OK||(moved&&loaded==ESP_ERR_NOT_FOUND)){
+                w->next=w->old;
+                err=apply_progress_delta(&w->next,&w->delta,moved,true,version,id,timestamp);
+                if(err!=ESP_OK)return err;
+                if(moved||w->delta.reading_time)err=save_tf_ex(id,&w->next,primary_owned);
+                if(err==ESP_OK){*noted=true;*sample=w->next;return ESP_OK;}
+            }else err=loaded;
+        }
+        if(!moved&&!w->delta.reading_time)return err;
         if(loaded!=ESP_OK){if(!before||!before->chapter_uid)return err;w->old=*before;}
         bool empty=false;
         for(slot=0;slot<2;++slot)if(rescue_read(slot,&w->record)==ESP_ERR_NOT_FOUND){empty=true;break;}
@@ -1002,14 +1029,9 @@ esp_err_t weread_progress_store_version_resilient(const char *id,weread_progress
         memcpy(w->record.media,captured,sizeof(w->record.media));w->record.expected=w->old;
     }
     w->next=w->old;
-    if(moved){
-        if(!w->delta.chapter_uid||w->delta.progress>100||!memchr(w->delta.summary,0,sizeof(w->delta.summary)))return ESP_ERR_INVALID_ARG;
-        w->next.chapter_uid=w->delta.chapter_uid;w->next.chapter_index=w->delta.chapter_index;w->next.chapter_offset=w->delta.chapter_offset;w->next.progress=w->delta.progress;
-        w->next.book_version=version;w->next.position_pending=true;w->next.time_pending=(w->next.overflow_time>0);wr_display_copy(w->next.summary,sizeof(w->next.summary),w->delta.summary);
-        w->next.pending_pages=w->delta.pending_pages>UINT32_MAX-w->next.pending_pages?UINT32_MAX:w->next.pending_pages+w->delta.pending_pages;
-    }
-    w->next.reading_time=w->delta.reading_time>UINT32_MAX-w->next.reading_time?UINT32_MAX:w->next.reading_time+w->delta.reading_time;
-    w->next.updated_at=timestamp;w->next.dirty=true;w->next.revision=next_revision(w->next.revision);w->record.desired=w->next;
+    esp_err_t err=apply_progress_delta(&w->next,&w->delta,moved,true,version,id,timestamp);
+    if(err!=ESP_OK)return err;
+    w->record.desired=w->next;
     {
         const weread_auth_session_t *session=weread_auth_get_current_session();
         if(session&&session->device_id[0])wr_copy(w->record.device,sizeof(w->record.device),session->device_id);
@@ -1030,13 +1052,11 @@ weread_progress_state_t weread_progress_state(const weread_progress_t *p) {
     return p->last_report_ms?WR_PROGRESS_SYNCED:WR_PROGRESS_LOCAL;
 }
 void weread_progress_outbox_reset(void) { WR_GUARD;
+    rescue_cache_invalidate();
     if(s_outbox.dir)closedir(s_outbox.dir);
     memset(&s_outbox,0,sizeof(s_outbox));
     memset(&s_observed,0,sizeof(s_observed));
     memset(&s_proto_tokens,0,sizeof(s_proto_tokens));
-#if defined(ESP_PLATFORM)
-    s_rescue_known_empty=false;
-#endif
 }
 esp_err_t weread_progress_outbox_next(char *id,size_t cap,uint64_t now) { WR_GUARD;
     if(!id||cap<WEREAD_BOOK_ID_CAP)return ESP_ERR_INVALID_ARG;
@@ -1107,6 +1127,9 @@ static esp_err_t outbox_failure(const char *id,const progress_identity_t *sessio
     return stored==ESP_OK?err:stored;
 }
 esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t now,weread_progress_t *out){
+    return weread_progress_outbox_report_ex(id,now_ms,now,false,out);
+}
+esp_err_t weread_progress_outbox_report_ex(const char *id,uint64_t now_ms,uint64_t now,bool ignore_backoff,weread_progress_t *out){
     if(!wr_valid_id(id)||!out||now>9007199254740991ULL)return ESP_ERR_INVALID_ARG;
     memset(out,0,sizeof(*out));weread_progress_t sent;progress_identity_t session;
     { WR_GUARD;
@@ -1117,7 +1140,7 @@ esp_err_t weread_progress_outbox_report(const char *id,uint64_t now_ms,uint64_t 
             return outbox_failure(id,&session,&sent,err,now,out);
         if(!sent.dirty||(!sent.position_pending&&!(sent.time_pending&&(sent.overflow_time>0||sent.reading_time>0))))return ESP_OK;
         if(sent.sync_conflict)return WEREAD_ERR_PROGRESS_CONFLICT;
-        if(sent.retry_after>now&&sent.retry_after-now<=300)return ESP_ERR_TIMEOUT;
+        if(!ignore_backoff&&sent.retry_after>now&&sent.retry_after-now<=300)return ESP_ERR_TIMEOUT;
     }
     if(!sent.position_pending&&sent.time_pending){
         weread_progress_t cloud;uint32_t version=0;

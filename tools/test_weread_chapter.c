@@ -145,7 +145,8 @@ static void merged_notes(void) {
         }
         units+=weread_utf16_length(original,n);
     }
-    html_text_free(&parsed);book_weread_close();mode=0;
+    html_text_free(&parsed);
+    book_weread_close();mode=0;
 }
 static void scan_fat_tree(const char *dir, bool in_wr, size_t *wr_css_count) {
     DIR *d = opendir(dir);
@@ -206,6 +207,140 @@ static void obfuscated_names(void) {
     assert(!weread_resource_path(NULL, "/abs", dir, sizeof(dir)));
     html_text_free(&parsed); book_weread_close(); mode = 0;
 }
+
+static void assert_file_bytes(const char *path, const char *expected) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    assert(feof(f));
+    fclose(f);
+    buf[n] = 0;
+    assert(strcmp(buf, expected) == 0);
+}
+
+static void test_expired_and_cache_cleanup(const char *root) {
+    mode = 0;
+    assert(weread_toc_sync("test_book_101") == ESP_OK);
+
+    const char *keep_names[] = {
+        "progress.json", "progress.json.tmp", "progress.json.previous",
+        "progress.json.123", "chapters.json.previous",
+        "cover-0123456789abcdef.gray", "cover.gray"
+    };
+    const char *keep_vals[] = {
+        "PROGRESS_KEEP", "TMP_KEEP", "PREV_KEEP",
+        "VID_KEEP", "TOC_PREV_KEEP",
+        "GRAY_KEEP", "LEGACY_GRAY_KEEP"
+    };
+    for (size_t i = 0; i < sizeof(keep_names) / sizeof(*keep_names); ++i) {
+        char p[512];
+        assert(wr_cache_path("test_book_101", keep_names[i], p, sizeof(p)) == ESP_OK);
+        assert(wr_write_bytes(p, keep_vals[i], strlen(keep_vals[i])) == ESP_OK);
+    }
+    const char *del_names[] = {
+        "cover-0123456789abcdef.img", "cover-0123456789abcdef.img.part",
+        "cover-0123456789abcdef.failed", "cover.img", "cover.failed",
+        "archive.tar", "chapter_9.html", "chapter-9.html.part", "chapter-9.json.tmp"
+    };
+    for (size_t i = 0; i < sizeof(del_names) / sizeof(*del_names); ++i) {
+        char p[512];
+        assert(wr_cache_path("test_book_101", del_names[i], p, sizeof(p)) == ESP_OK);
+        assert(wr_write_bytes(p, "TEMP_DELETE_ME", 14) == ESP_OK);
+    }
+    char txt_keep[512], txt_del[512];
+    assert(wr_cache_path("txt_book_202", "cover.gray", txt_keep, sizeof(txt_keep)) == ESP_OK);
+    assert(wr_write_bytes(txt_keep, "TXT_GRAY", 8) == ESP_OK);
+    assert(wr_cache_path("txt_book_202", "archive.zip", txt_del, sizeof(txt_del)) == ESP_OK);
+    assert(wr_write_bytes(txt_del, "TXT_ARCHIVE", 11) == ESP_OK);
+
+    /* WR-UX-01a expired read-only open/read/map without network */
+    assert(weread_auth_mark_expired() == ESP_OK);
+    assert(weread_auth_is_expired() && !weread_auth_is_authenticated());
+    int dl_before = downloads, req_before = requests;
+    assert(weread_chapter_cached("test_book_101", 1));
+    char *text = NULL; size_t len = 0;
+    assert(weread_chapter_load("test_book_101", 1, &text, &len) == ESP_OK && len > 0);
+    free(text); text = NULL;
+    assert(weread_chapter_load("test_book_101", 999, &text, &len) == ESP_ERR_INVALID_STATE && !text);
+    assert(book_weread_prepare_open("test_book_101") == ESP_OK);
+    assert(book_weread_open("weread://test_book_101") == ESP_OK);
+    html_text_t parsed = {0};
+    assert(book_weread_load(0, NULL, NULL, &parsed) == ESP_OK);
+    uint32_t mapped = 0;
+    assert(book_weread_map(0, true, 0, &mapped) == ESP_OK);
+    assert(book_weread_map_detached("test_book_101", 1, 100, false, 0, &mapped) == ESP_OK);
+    html_text_free(&parsed);
+    assert(downloads == dl_before && requests == req_before);
+
+    /* WR-UX-09a storage info, inspection, and cached chapter count */
+    uint64_t free_b = 0, total_b = 0;
+    assert(weread_chapter_storage_info(&free_b, &total_b) == ESP_OK && free_b > 0 && total_b > 0);
+    uint16_t cached_c = 0, total_c = 0;
+    assert(weread_chapter_count_cached("test_book_101", &cached_c, &total_c, NULL, NULL) == ESP_OK);
+    assert(cached_c == 1 && total_c == 1);
+
+    weread_chapter_book_cache_info_t binfo = {0};
+    assert(weread_chapter_inspect_book_cache("test_book_101", &binfo, NULL, NULL) == ESP_OK);
+    assert(binfo.chapter_bytes > 0 && binfo.cover_bytes > 0 && binfo.meta_bytes > 0 && binfo.reclaimable_bytes > 0);
+    assert(binfo.total_bytes == binfo.chapter_bytes + binfo.cover_bytes + binfo.meta_bytes);
+    assert(binfo.chapter_manifest_count >= 1);
+
+    weread_chapter_cache_stats_t stats = {0};
+    assert(weread_chapter_inspect_cache_stats(&stats, NULL, NULL) == ESP_OK);
+    assert(stats.book_dir_count >= 2 && stats.books_with_chapters >= 2);
+    assert(stats.reclaimable_bytes >= binfo.reclaimable_bytes && stats.free_bytes > 0);
+
+    /* Active book cannot be cleaned; clean_all_caches skips open book and cleans txt_book_202 */
+    assert(weread_chapter_clean_book_cache("test_book_101", NULL, NULL, NULL) == ESP_ERR_INVALID_STATE);
+    uint64_t freed_all = 0; uint32_t cleaned_books = 0;
+    assert(weread_chapter_clean_all_caches(&freed_all, &cleaned_books, NULL, NULL) == ESP_OK);
+    assert(cleaned_books == 1 && freed_all > 0);
+    assert(access(txt_del, F_OK) != 0);
+    assert_file_bytes(txt_keep, "TXT_GRAY");
+    assert(weread_chapter_cached("test_book_101", 1));
+
+    book_weread_close();
+
+    /* Mid-clean cancellation */
+    stop = true;
+    assert(weread_chapter_clean_book_cache("test_book_101", NULL, cancel, NULL) == ESP_ERR_INVALID_STATE);
+    stop = false;
+
+    /* Selective cleanup of test_book_101 deletes chapters/, res/, manifests, temp covers; keeps progress/TOC/gray */
+    uint64_t freed = 0;
+    assert(weread_chapter_clean_book_cache("test_book_101", &freed, cancel, NULL) == ESP_OK && freed > 0);
+    for (size_t i = 0; i < sizeof(del_names) / sizeof(*del_names); ++i) {
+        char p[512];
+        assert(wr_cache_path("test_book_101", del_names[i], p, sizeof(p)) == ESP_OK);
+        assert(access(p, F_OK) != 0);
+    }
+    char chapters_dir[512], res_dir[512], ch1_json[512], res_json[512];
+    assert(wr_cache_path("test_book_101", "chapters", chapters_dir, sizeof(chapters_dir)) == ESP_OK);
+    assert(wr_cache_path("test_book_101", "res", res_dir, sizeof(res_dir)) == ESP_OK);
+    assert(wr_cache_path("test_book_101", "chapter-1.json", ch1_json, sizeof(ch1_json)) == ESP_OK);
+    assert(wr_cache_path("test_book_101", "resources.json", res_json, sizeof(res_json)) == ESP_OK);
+    assert(access(chapters_dir, F_OK) != 0 && access(res_dir, F_OK) != 0);
+    assert(access(ch1_json, F_OK) != 0 && access(res_json, F_OK) != 0);
+
+    for (size_t i = 0; i < sizeof(keep_names) / sizeof(*keep_names); ++i) {
+        char p[512];
+        assert(wr_cache_path("test_book_101", keep_names[i], p, sizeof(p)) == ESP_OK);
+        assert_file_bytes(p, keep_vals[i]);
+    }
+    char toc_json[512], auth_json[512], shelf_json[512], dev_id[512];
+    assert(wr_cache_path("test_book_101", "chapters.json", toc_json, sizeof(toc_json)) == ESP_OK);
+    snprintf(auth_json, sizeof(auth_json), "%s/auth.json", root);
+    snprintf(shelf_json, sizeof(shelf_json), "%s/shelf.json", root);
+    snprintf(dev_id, sizeof(dev_id), "%s/device_id", root);
+    assert(access(toc_json, F_OK) == 0 && access(auth_json, F_OK) == 0 &&
+           access(shelf_json, F_OK) == 0 && access(dev_id, F_OK) == 0);
+
+    assert(weread_chapter_count_cached("test_book_101", &cached_c, &total_c, NULL, NULL) == ESP_OK);
+    assert(cached_c == 0 && total_c == 1);
+    assert(weread_chapter_inspect_book_cache("test_book_101", &binfo, NULL, NULL) == ESP_OK);
+    assert(binfo.reclaimable_bytes == 0 && binfo.chapter_bytes == 0 && binfo.cover_bytes > 0 && binfo.meta_bytes > 0);
+}
 int main(void) {
     char root[] = "/tmp/kiiko-weread-chapter-XXXXXX"; assert(mkdtemp(root));
     assert(weread_auth_init(root) == ESP_OK);
@@ -247,6 +382,13 @@ int main(void) {
     html_text_free(&parsed);
     // 单独覆盖代理对、实体、标签和反向映射。/ Cover surrogate pairs, entities, markup and inverse mapping.
     assert(weread_utf16_length("甲😀乙",strlen("甲😀乙"))==4);
+    assert(weread_utf16_length("Hello, WeRead!", 14) == 14);
+    assert(weread_utf16_length("éüñ", strlen("éüñ")) == 3);
+    // Invalid UTF-8 (overlong E0 80 AF, surrogate ED A0 80, >U+10FFFF F4 90 80 80, lone cont 80, truncated E4 B8)
+    assert(weread_utf16_length("\xe0\x80\xaf", 3) == 3);
+    assert(weread_utf16_length("\xed\xa0\x80", 3) == 3);
+    assert(weread_utf16_length("\xf4\x90\x80\x80", 4) == 4);
+    assert(weread_utf16_length("a\x80\xe4\xb8z", 5) == 5);
     assert(weread_chapter_directory("test_book_101",1,dir,sizeof(dir))==ESP_OK);
     const char *html="<p>甲😀&amp;乙</p>";char map_path[600],body_path[600];
     snprintf(body_path,sizeof(body_path),"%s/body.html",dir);
@@ -261,7 +403,41 @@ int main(void) {
     assert(book_weread_map(0,false,co,&back)==ESP_OK && back==local);
     local=(uint32_t)(strstr(parsed.utf8,"&")-parsed.utf8);
     assert(book_weread_map(0,true,local,&co)==ESP_OK && co==6);
-    html_text_free(&parsed);book_weread_close();
+    html_text_free(&parsed);
+    // Exhaustive long-chapter run-length map vs file-map ground-truth comparison (30k+ chars, >8192 limit).
+    {
+        size_t pcount = 260;
+        size_t html_cap = pcount * 256u + 64u;
+        char *long_html = malloc(html_cap);
+        assert(long_html);
+        size_t pos = 0;
+        for (size_t k = 0; k < pcount; ++k) {
+            pos += (size_t)snprintf(long_html + pos, html_cap - pos,
+                "<p>第%04zu段正文MixedASCII😀&amp;实体。这是用来测试超过八千字符长章精确位置映射的连续文本内容。</p>", k);
+        }
+        assert(pos > 20000 && wr_write_bytes(body_path, long_html, pos) == ESP_OK);
+        uint32_t total_units = weread_utf16_length(long_html, pos);
+        struct { weread_position_header_t h; weread_position_point_t p[2]; } lmap = {
+            {WEREAD_POSITION_MAGIC, 2, (uint32_t)pos, total_units}, {{0, 0}, {(uint32_t)pos, total_units}}};
+        assert(wr_write_bytes(map_path, &lmap, sizeof(lmap)) == ESP_OK);
+        assert(book_weread_load(0, NULL, NULL, &parsed) == ESP_OK);
+        assert(book_weread_commit_loaded(&(size_t){0}, &(uint32_t){0}) == ESP_OK);
+        size_t cache_b = book_weread_map_cache_bytes();
+        assert(cache_b > 0 && cache_b <= 65536);
+        assert(parsed.len > 15000);
+        for (size_t off = 0; off <= parsed.len; off += 37) {
+            uint32_t rc = 0, fc = 0;
+            assert(book_weread_map_cached(0, 100, true, (uint32_t)off, &rc) == ESP_OK);
+            assert(book_weread_map_detached("test_book_101", 1, 100, false, (uint32_t)off, &fc) == ESP_OK);
+            assert(rc == fc);
+        }
+        uint32_t rb = 0;
+        assert(book_weread_map_cached(0, 100, false, 0, &rb) == ESP_OK && rb == 0);
+        assert(book_weread_map_cached(0, 100, false, total_units, &rb) == ESP_OK);
+        html_text_free(&parsed);
+        free(long_html);
+    }
+    book_weread_close();
     mode = 0; assert(weread_chapter_load("txt_book_202", 1, &text, &len) == ESP_OK);
     assert(len && strstr(text, "序章")); free(text);
     merged_notes();
@@ -287,6 +463,7 @@ int main(void) {
     book_weread_close();
     mode = 13; assert(weread_toc_sync("test_book_101") == ESP_OK && weread_chapter_load("test_book_101", 6, &text, &len) == ESP_OK && strstr(text, "外链插图")); free(text);
     mode = 0;
+    test_expired_and_cache_cleanup(root);
     weread_shelf_clear(); weread_auth_clear_session();
     puts("WeRead chapters: encrypted ZIP, TAR, ordered assembly, offline, cancellation, 402/499/-2063 and bounded inflation passed.");
     return 0;

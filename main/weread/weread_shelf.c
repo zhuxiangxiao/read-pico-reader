@@ -23,13 +23,26 @@
 #include <time.h>
 #include <unistd.h>
 
+_Static_assert(sizeof(weread_shelf_item_t) < 512, "weread_shelf_item_t budget");
+
+static uint16_t clamp_u16(uint64_t v) { return v > UINT16_MAX ? UINT16_MAX : (uint16_t)v; }
+
 static cJSON *s_shelf;
+static cJSON **s_shelf_index;
 static uint64_t s_checked_at, s_checked_key;
 static size_t s_sync_done, s_sync_total, s_sync_skipped;
+static bool s_counts_dirty;
 
+#define SHELF_HASH_SLOTS 2048u
+#define SHELF_HASH_TOMB ((cJSON *)(uintptr_t)1)
 static cJSON *books(cJSON *s) { return cJSON_GetObjectItemCaseSensitive(s, "books"); }
 static const char *item_id(const cJSON *v) {
     return cJSON_IsString(v) ? v->valuestring : wr_string(v, "bookId");
+}
+static uint32_t id_hash(const char *id) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) hash = (hash ^ *p) * 16777619u;
+    return hash;
 }
 static cJSON *find(cJSON *array, const char *id) {
     cJSON *v;
@@ -39,9 +52,60 @@ static cJSON *find(cJSON *array, const char *id) {
     }
     return NULL;
 }
+static cJSON **obj_idx_slot(cJSON **idx, const char *id, bool for_insert) {
+    if (!idx || !id) return NULL;
+    size_t slot = id_hash(id) & (SHELF_HASH_SLOTS - 1u), tomb = SHELF_HASH_SLOTS;
+    for (size_t step = 0; step < SHELF_HASH_SLOTS; ++step, slot = (slot + 1u) & (SHELF_HASH_SLOTS - 1u)) {
+        if (!idx[slot]) return for_insert ? &idx[tomb < SHELF_HASH_SLOTS ? tomb : slot] : NULL;
+        if (idx[slot] == SHELF_HASH_TOMB) { if (tomb == SHELF_HASH_SLOTS) tomb = slot; continue; }
+        const char *s = item_id(idx[slot]);
+        if (s && !strcmp(s, id)) return &idx[slot];
+    }
+    return (for_insert && tomb < SHELF_HASH_SLOTS) ? &idx[tomb] : NULL;
+}
+static inline cJSON *obj_idx_find(cJSON *const *idx, const char *id) {
+    cJSON **p = obj_idx_slot((cJSON **)idx, id, false);
+    return p ? *p : NULL;
+}
+static inline void obj_idx_put(cJSON **idx, cJSON *node) {
+    const char *id = node ? item_id(node) : NULL;
+    cJSON **p = id ? obj_idx_slot(idx, id, true) : NULL;
+    if (p) *p = node;
+}
+static inline void obj_idx_del(cJSON **idx, const char *id) {
+    cJSON **p = obj_idx_slot(idx, id, false);
+    if (p) *p = SHELF_HASH_TOMB;
+}
+static cJSON **obj_idx_build(cJSON *array) {
+    if (!cJSON_IsArray(array) || !array->child) return NULL;
+    cJSON **idx = wr_alloc(SHELF_HASH_SLOTS * sizeof(*idx));
+    if (!idx) return NULL;
+    cJSON *v;
+    cJSON_ArrayForEach(v, array) obj_idx_put(idx, v);
+    return idx;
+}
+static void shelf_index_rebuild(void) {
+    free(s_shelf_index);
+    cJSON *array = wr_owner_matches(s_shelf) ? books(s_shelf) : NULL;
+    s_shelf_index = array ? obj_idx_build(array) : NULL;
+}
+static cJSON *find_shelf(const char *id) {
+    if (!s_shelf || !id) return NULL;
+    cJSON *array = books(s_shelf);
+    return s_shelf_index ? obj_idx_find(s_shelf_index, id) : find(array, id);
+}
+static inline cJSON *find_maybe(cJSON *array, cJSON *const *idx, const char *id) {
+    return idx ? obj_idx_find(idx, id) : find(array, id);
+}
+static void remove_id_idx(cJSON *array, cJSON **idx, const char *id) {
+    cJSON *v = find_maybe(array, idx, id);
+    if (v) {
+        if (idx) obj_idx_del(idx, id);
+        cJSON_Delete(cJSON_DetachItemViaPointer(array, v));
+    }
+}
 static void remove_id(cJSON *array, const char *id) {
-    cJSON *v = find(array, id);
-    if (v) cJSON_Delete(cJSON_DetachItemViaPointer(array, v));
+    remove_id_idx(array, NULL, id);
 }
 static bool readable_format(const char *f) {
     return !f || !*f || !strcasecmp(f, "epub") || !strcasecmp(f, "txt");
@@ -55,28 +119,88 @@ static bool readable(const cJSON *v) {
     if (wr_uint(v, "type", &type) && type != 0) return false;
     return readable_id(id) && readable_format(wr_string(v, "format"));
 }
-static esp_err_t merge_book(cJSON *array, const cJSON *v) {
+static uint64_t number(const cJSON *o, const char *key);
+static esp_err_t apply_book_fields(cJSON *dst, const cJSON *v) {
+    uint64_t new_ver = number(v, "bookVersion");
+    if (!new_ver) new_ver = number(v, "version");
+    bool version_changed = new_ver && number(dst, "bookVersion") != new_ver;
+    // 缓存阅读实际使用的完整字段，兼容 E-Ink 2.1.2 的 version/bookVersion 并跳过简介等大字段。
+    // Keep reader fields, normalizing version->bookVersion while skipping large unused fields like intro.
+    const char *fields[]={"bookId","title","author","cover","format","bookVersion","totalWords","readUpdateTime","updateTime","readingProgress"};
+    for(unsigned i=0;i<sizeof(fields)/sizeof(*fields);++i){
+        const cJSON *field=cJSON_GetObjectItemCaseSensitive(v,fields[i]);
+        if(!field&&!strcmp(fields[i],"bookVersion"))field=cJSON_GetObjectItemCaseSensitive(v,"version");
+        if(field&&!wr_set_copy(dst,fields[i],field))return ESP_ERR_NO_MEM;
+    }
+    if (version_changed) {
+        cJSON_DeleteItemFromObjectCaseSensitive(dst, "cachedChapters");
+        cJSON_DeleteItemFromObjectCaseSensitive(dst, "totalChapters");
+    }
+    return ESP_OK;
+}
+static cJSON *ensure_owned(cJSON *array, cJSON **idx, cJSON *node) {
+    if (!node || !(node->type & cJSON_IsReference)) return node;
+    const char *id = item_id(node);
+    cJSON *copy = wr_dup_json(node);
+    if (!copy) return NULL;
+    if (idx && id) obj_idx_del(idx, id);
+    cJSON_ReplaceItemViaPointer(array, node, copy);
+    if (idx) obj_idx_put(idx, copy);
+    return copy;
+}
+static cJSON *clone_shelf_shallow(const cJSON *src) {
+    cJSON *dst = src ? cJSON_Duplicate(src, false) : cJSON_CreateObject();
+    if (!dst) return NULL;
+    for (const cJSON *c = src ? src->child : NULL; c; c = c->next) {
+        if (c->string && !strcmp(c->string, "books") && cJSON_IsArray(c)) {
+            cJSON *arr = cJSON_AddArrayToObject(dst, "books");
+            if (!arr) { cJSON_Delete(dst); return NULL; }
+            cJSON *v;
+            cJSON_ArrayForEach(v, c) {
+                if (!cJSON_AddItemReferenceToArray(arr, v)) { cJSON_Delete(dst); return NULL; }
+            }
+        } else if (c->string && !wr_set_copy(dst, c->string, c)) {
+            cJSON_Delete(dst);
+            return NULL;
+        }
+    }
+    return dst;
+}
+static void commit_shelf_tree(cJSON *next) {
+    cJSON *w;
+    cJSON_ArrayForEach(w, books(next)) {
+        if (w->type & cJSON_IsReference) {
+            cJSON *orig = find_shelf(item_id(w));
+            if (orig && orig->child == w->child) orig->child = NULL;
+            w->type &= ~cJSON_IsReference;
+        }
+    }
+    cJSON_Delete(s_shelf);
+    s_shelf = next;
+    s_checked_at = s_checked_key = 0;
+    s_counts_dirty = false;
+    shelf_index_rebuild();
+}
+static esp_err_t merge_book_idx(cJSON *array, cJSON **idx, const cJSON *v) {
     const char *id = item_id(v);
     if (!cJSON_IsObject(v) || !wr_valid_id(id)) return ESP_ERR_INVALID_RESPONSE;
-    if (!readable(v)) { remove_id(array, id); return ESP_OK; }
-    cJSON *old = find(array, id);
+    if (!readable(v)) { remove_id_idx(array, idx, id); return ESP_OK; }
+    cJSON *old = find_maybe(array, idx, id);
     if (!old) {
         cJSON *copy = cJSON_CreateObject();
         if (!copy) return ESP_ERR_NO_MEM;
         if (!cJSON_AddItemToArray(array, copy)) { cJSON_Delete(copy); return ESP_ERR_NO_MEM; }
         old = copy;
+    } else {
+        old = ensure_owned(array, idx, old);
+        if (!old) return ESP_ERR_NO_MEM;
     }
-    // 缓存阅读实际使用的完整字段，兼容 E-Ink 2.1.2 的 version/bookVersion 并跳过简介等大字段。
-    // Keep reader fields, normalizing version->bookVersion while skipping large unused fields like intro.
-    const char *fields[] = {"bookId", "title", "author", "cover", "format", "bookVersion", "totalWords", "readUpdateTime", "updateTime", "readingProgress"};
-    for (unsigned i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
-        const cJSON *field = cJSON_GetObjectItemCaseSensitive(v, fields[i]);
-        if (!field && !strcmp(fields[i], "bookVersion")) {
-            field = cJSON_GetObjectItemCaseSensitive(v, "version");
-        }
-        if (field && !wr_set_copy(old, fields[i], field)) return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
+    esp_err_t err = apply_book_fields(old, v);
+    if (err == ESP_OK && idx) obj_idx_put(idx, old);
+    return err;
+}
+static esp_err_t merge_book(cJSON *array, const cJSON *v) {
+    return merge_book_idx(array, NULL, v);
 }
 static esp_err_t apply_progress_entry(cJSON *array, const cJSON *v) {
     const char *id = item_id(v);
@@ -121,15 +245,32 @@ static esp_err_t validate_books(cJSON *array) {
     free(items);
     return err;
 }
+static void relink_array(cJSON *array, cJSON *const *ptrs, size_t n) {
+    if (!array) return;
+    if (!n) { array->child = NULL; return; }
+    array->child = ptrs[0];
+    for (size_t i = 0; i < n; ++i) {
+        ptrs[i]->next = (i + 1u < n) ? ptrs[i + 1u] : NULL;
+        ptrs[i]->prev = (i > 0u) ? ptrs[i - 1u] : ptrs[n - 1u];
+    }
+}
 static esp_err_t sort_shelf(cJSON *s) {
     cJSON *array = books(s);
     size_t n = (size_t)cJSON_GetArraySize(array);
-    if (!n) return ESP_OK;
-    cJSON **ptrs = wr_alloc(n * sizeof(*ptrs));
+    if (n <= 1u) return ESP_OK;
+    cJSON **ptrs = wr_alloc_raw(n * sizeof(*ptrs));
     if (!ptrs) return ESP_ERR_NO_MEM;
-    for (size_t i = 0; i < n; ++i) ptrs[i] = cJSON_DetachItemFromArray(array, 0);
-    qsort(ptrs, n, sizeof(*ptrs), compare);
-    for (size_t i = 0; i < n; ++i) cJSON_AddItemToArray(array, ptrs[i]);
+    size_t i = 0; bool sorted = true;
+    cJSON *v;
+    cJSON_ArrayForEach(v, array) {
+        ptrs[i] = v;
+        if (i > 0u && compare(&ptrs[i - 1u], &ptrs[i]) > 0) sorted = false;
+        ++i;
+    }
+    if (!sorted) {
+        qsort(ptrs, n, sizeof(*ptrs), compare);
+        relink_array(array, ptrs, n);
+    }
     free(ptrs);
     return ESP_OK;
 }
@@ -140,9 +281,10 @@ static esp_err_t shelf_path(char *out, size_t cap) {
 static esp_err_t persist(cJSON *s) {
     char path[512];
     esp_err_t err = shelf_path(path, sizeof(path));
-    return err == ESP_OK ? wr_write_json(path, s) : err;
+    if (err == ESP_OK) err = wr_write_json(path, s);
+    if (err == ESP_OK && s == s_shelf) s_counts_dirty = false;
+    return err;
 }
-
 void weread_shelf_sync_discard(void) {
     // 单次流式同步不滞留中间响应对象；仅清零可见状态。/ Single-shot streaming sync retains no intermediate DOM response.
 }
@@ -153,10 +295,14 @@ void weread_shelf_sync_progress(size_t *done, size_t *total, size_t *skipped) {
     if (skipped) *skipped = s_sync_skipped;
 }
 void weread_shelf_clear(void) { WR_GUARD;
+    weread_shelf_sync_discard();
     cJSON_Delete(s_shelf);
     s_shelf = NULL;
+    free(s_shelf_index);
+    s_shelf_index = NULL;
     s_checked_at = s_checked_key = 0;
     s_sync_done = s_sync_total = s_sync_skipped = 0;
+    s_counts_dirty = false;
 }
 size_t weread_shelf_count(void) { WR_GUARD;
     return wr_owner_matches(s_shelf) ? (size_t)cJSON_GetArraySize(books(s_shelf)) : 0;
@@ -219,18 +365,18 @@ uint64_t weread_cover_key(const char *id, const char *url) { WR_GUARD;
     }
     return key;
 }
-esp_err_t weread_cover_cache_path(const char *id, const char *kind, char *path, size_t cap) { WR_GUARD;
-    if (!wr_owner_matches(s_shelf) || !wr_valid_id(id) || !kind ||
-        (strcmp(kind, "img") && strcmp(kind, "gray") && strcmp(kind, "failed"))) return ESP_ERR_INVALID_ARG;
-    const cJSON *book = find(books(s_shelf), id); if (!book) return ESP_ERR_NOT_FOUND;
-    char leaf[64]; snprintf(leaf, sizeof(leaf), "cover-%016" PRIx64 ".%s", weread_cover_key(id, wr_string(book, "cover")), kind);
-    return wr_cache_path(id, leaf, path, cap);
+esp_err_t weread_cover_cache_path(const char *id,const char *kind,char *path,size_t cap){WR_GUARD;
+    if(!wr_owner_matches(s_shelf)||!wr_valid_id(id)||!kind||
+       (strcmp(kind,"img")&&strcmp(kind,"gray")&&strcmp(kind,"failed")))return ESP_ERR_INVALID_ARG;
+    const cJSON *book=find_shelf(id);if(!book)return ESP_ERR_NOT_FOUND;
+    char leaf[64];snprintf(leaf,sizeof(leaf),"cover-%016" PRIx64 ".%s",weread_cover_key(id,wr_string(book,"cover")),kind);
+    return wr_cache_path(id,leaf,path,cap);
 }
-bool weread_cover_is_original(const char *id, const char *url) { WR_GUARD;
-    const char *raw = wr_owner_matches(s_shelf) ? wr_string(find(books(s_shelf), id), "cover") : NULL;
-    if (!raw || !url || strncmp(url, "https://", 8)) return false;
-    if (!strncmp(raw, "http://", 7)) raw += 7;
-    else if (!strncmp(raw, "https://", 8)) raw += 8;
+bool weread_cover_is_original(const char *id,const char *url){WR_GUARD;
+    const char *raw=wr_owner_matches(s_shelf)?wr_string(find_shelf(id),"cover"):NULL;
+    if(!raw||!url||strncmp(url,"https://",8))return false;
+    if(!strncmp(raw,"http://",7))raw+=7;
+    else if(!strncmp(raw,"https://",8))raw+=8;
     else return false;
     return !strcmp(raw, url + 8);
 }
@@ -257,52 +403,114 @@ static bool decode(const cJSON *b, weread_book_t *out) {
 bool weread_shelf_get(size_t i, weread_book_t *out) { WR_GUARD;
     return i < weread_shelf_count() && decode(cJSON_GetArrayItem(books(s_shelf), (int)i), out);
 }
-esp_err_t weread_shelf_snapshot(weread_shelf_item_t **out, size_t *count) { WR_GUARD;
-    if (!out || !count) return ESP_ERR_INVALID_ARG;
-    *out = NULL; *count = weread_shelf_count(); if (!*count) return ESP_OK;
-    weread_shelf_item_t *items = wr_alloc(*count * sizeof(*items));
-    if (!items) { *count = 0; return ESP_ERR_NO_MEM; }
-    size_t i = 0; cJSON *book;
-    cJSON_ArrayForEach(book, books(s_shelf)) {
-        weread_shelf_item_t *item = &items[i++]; const char *id = item_id(book), *url = wr_string(book, "cover");
-        if (!wr_valid_id(id)) { free(items); *count = 0; return ESP_ERR_INVALID_RESPONSE; }
-        wr_copy(item->book_id, sizeof(item->book_id), id);
-        wr_display_copy(item->title, sizeof(item->title), wr_string(book, "title"));
-        wr_display_copy(item->author, sizeof(item->author), wr_string(book, "author"));
-        item->has_cover = url && *url;
-        item->read_update_time = number(book, "readUpdateTime");
-        item->update_time = number(book, "updateTime");
-        item->chapter_index = (uint32_t)number(cJSON_GetObjectItemCaseSensitive(book, "readingProgress"), "chapterIdx");
-        item->cover_key = weread_cover_key(id, url);
-        item->progress = (uint32_t)number(cJSON_GetObjectItemCaseSensitive(book, "readingProgress"), "progress");
+esp_err_t weread_shelf_snapshot(weread_shelf_item_t **out,size_t *count){WR_GUARD;
+    if(!out||!count)return ESP_ERR_INVALID_ARG;
+    *out=NULL;*count=weread_shelf_count();if(!*count)return ESP_OK;
+    weread_shelf_item_t *items=wr_alloc(*count*sizeof(*items));
+    if(!items){*count=0;return ESP_ERR_NO_MEM;}
+    size_t i=0;cJSON *book;
+    cJSON_ArrayForEach(book,books(s_shelf)){
+        weread_shelf_item_t *item=&items[i++];const char *id=item_id(book),*url=wr_string(book,"cover");
+        if(!wr_valid_id(id)){free(items);*count=0;return ESP_ERR_INVALID_RESPONSE;}
+        wr_copy(item->book_id,sizeof(item->book_id),id);wr_display_copy(item->title,sizeof(item->title),wr_string(book,"title"));
+        wr_display_copy(item->author,sizeof(item->author),wr_string(book,"author"));item->has_cover=url&&*url;
+        item->read_update_time=number(book,"readUpdateTime");item->update_time=number(book,"updateTime");
+        item->chapter_index=(uint32_t)number(cJSON_GetObjectItemCaseSensitive(book,"readingProgress"),"chapterIdx");
+        item->cover_key=weread_cover_key(id,url);item->progress=(uint32_t)number(cJSON_GetObjectItemCaseSensitive(book,"readingProgress"),"progress");
+        item->cached_chapters=clamp_u16(number(book,"cachedChapters"));
+        item->total_chapters=clamp_u16(number(book,"totalChapters"));
+        if(item->total_chapters>0&&item->cached_chapters>item->total_chapters)item->cached_chapters=item->total_chapters;
     }
     *out = items;
     return ESP_OK;
 }
 bool weread_shelf_find(const char *id, weread_book_t *out) { WR_GUARD;
-    return wr_valid_id(id) && wr_owner_matches(s_shelf) && decode(find(books(s_shelf), id), out);
+    return wr_valid_id(id) && wr_owner_matches(s_shelf) && decode(find_shelf(id), out);
 }
 uint32_t weread_shelf_book_version(const char *id) { WR_GUARD;
     if (!wr_valid_id(id) || !wr_owner_matches(s_shelf)) return 0;
-    const cJSON *b = find(books(s_shelf), id);
+    const cJSON *b = find_shelf(id);
     uint32_t v = (uint32_t)number(b, "bookVersion");
     return v ? v : (uint32_t)number(b, "version");
 }
-esp_err_t weread_shelf_set_version(const char *id, uint32_t version) { WR_GUARD;
-    cJSON *book = wr_valid_id(id) && wr_owner_matches(s_shelf) ? find(books(s_shelf), id) : NULL;
+esp_err_t weread_shelf_set_version(const char *id,uint32_t version){WR_GUARD;
+    cJSON *book=wr_valid_id(id)&&wr_owner_matches(s_shelf)?find_shelf(id):NULL;
+    if(!book)return ESP_ERR_NOT_FOUND;
+    if(!version||number(book,"bookVersion")==version)return ESP_OK;
+    cJSON *value=cJSON_CreateNumber(version);if(!value)return ESP_ERR_NO_MEM;
+    cJSON *old=cJSON_DetachItemFromObjectCaseSensitive(book,"bookVersion");
+    cJSON *old_c=cJSON_DetachItemFromObjectCaseSensitive(book,"cachedChapters");
+    cJSON *old_t=cJSON_DetachItemFromObjectCaseSensitive(book,"totalChapters");
+    cJSON_AddItemToObjectCS(book,"bookVersion",value);
+    esp_err_t err=persist(s_shelf);
+    // 持续OOM时恢复旧节点也不能分配key。/ Restoring the old node must not allocate a key during persistent OOM.
+    if(err!=ESP_OK){
+        cJSON_DeleteItemFromObject(book,"bookVersion");
+        if(old)cJSON_AddItemToObjectCS(book,"bookVersion",old);
+        if(old_c)cJSON_AddItemToObjectCS(book,"cachedChapters",old_c);
+        if(old_t)cJSON_AddItemToObjectCS(book,"totalChapters",old_t);
+    }else{cJSON_Delete(old);cJSON_Delete(old_c);cJSON_Delete(old_t);}
+    return err;
+}
+bool weread_shelf_get_chapter_counts(const char *book_id, uint16_t *cached, uint16_t *total) { WR_GUARD;
+    if (cached) *cached = 0;
+    if (total) *total = 0;
+    if (!wr_valid_id(book_id) || !wr_owner_matches(s_shelf)) return false;
+    cJSON *book = find_shelf(book_id);
+    if (!book) return false;
+    uint16_t c = clamp_u16(number(book, "cachedChapters"));
+    uint16_t t = clamp_u16(number(book, "totalChapters"));
+    if (t > 0 && c > t) c = t;
+    if (cached) *cached = c;
+    if (total) *total = t;
+    return true;
+}
+static esp_err_t set_chapter_counts_locked(const char *book_id, uint16_t cached, uint16_t total,
+    bool persist_now, bool *changed_out) {
+    if (changed_out) *changed_out = false;
+    if (!wr_valid_id(book_id)) return ESP_ERR_INVALID_ARG;
+    if (!wr_owner_matches(s_shelf)) return ESP_ERR_INVALID_STATE;
+    cJSON *book = find_shelf(book_id);
     if (!book) return ESP_ERR_NOT_FOUND;
-    if (!version || number(book, "bookVersion") == version) return ESP_OK;
-    cJSON *value = cJSON_CreateNumber(version); if (!value) return ESP_ERR_NO_MEM;
-    cJSON *old = cJSON_DetachItemFromObjectCaseSensitive(book, "bookVersion");
-    cJSON_AddItemToObjectCS(book, "bookVersion", value);
-    esp_err_t err = persist(s_shelf);
+    if (total > 0 && cached > total) cached = total;
+    if (number(book, "cachedChapters") == cached && number(book, "totalChapters") == total) {
+        return (persist_now && s_counts_dirty) ? persist(s_shelf) : ESP_OK;
+    }
+    cJSON *nc = cJSON_CreateNumber(cached);
+    cJSON *nt = cJSON_CreateNumber(total);
+    if (!nc || !nt) {
+        cJSON_Delete(nc);
+        cJSON_Delete(nt);
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON *old_c = cJSON_DetachItemFromObjectCaseSensitive(book, "cachedChapters");
+    cJSON *old_t = cJSON_DetachItemFromObjectCaseSensitive(book, "totalChapters");
+    cJSON_AddItemToObjectCS(book, "cachedChapters", nc);
+    cJSON_AddItemToObjectCS(book, "totalChapters", nt);
+    esp_err_t err = persist_now ? persist(s_shelf) : ESP_OK;
     if (err != ESP_OK) {
-        cJSON_DeleteItemFromObject(book, "bookVersion");
-        if (old) cJSON_AddItemToObjectCS(book, "bookVersion", old);
+        cJSON_DeleteItemFromObjectCaseSensitive(book, "cachedChapters");
+        cJSON_DeleteItemFromObjectCaseSensitive(book, "totalChapters");
+        if (old_c) cJSON_AddItemToObjectCS(book, "cachedChapters", old_c);
+        if (old_t) cJSON_AddItemToObjectCS(book, "totalChapters", old_t);
     } else {
-        cJSON_Delete(old);
+        cJSON_Delete(old_c);
+        cJSON_Delete(old_t);
+        if (!persist_now) s_counts_dirty = true;
+        if (changed_out) *changed_out = true;
     }
     return err;
+}
+esp_err_t weread_shelf_set_chapter_counts(const char *book_id, uint16_t cached, uint16_t total) { WR_GUARD;
+    return set_chapter_counts_locked(book_id, cached, total, true, NULL);
+}
+esp_err_t weread_shelf_set_chapter_counts_mem(const char *book_id, uint16_t cached, uint16_t total, bool *changed) { WR_GUARD;
+    return set_chapter_counts_locked(book_id, cached, total, false, changed);
+}
+esp_err_t weread_shelf_flush_counts(void) { WR_GUARD;
+    if (!s_counts_dirty) return ESP_OK;
+    if (!wr_owner_matches(s_shelf)) { s_counts_dirty = false; return ESP_OK; }
+    return persist(s_shelf);
 }
 esp_err_t weread_shelf_save(void) { WR_GUARD;
     return wr_owner_matches(s_shelf) ? persist(s_shelf) : ESP_ERR_INVALID_STATE;
@@ -319,7 +527,7 @@ esp_err_t weread_shelf_load(void) { WR_GUARD;
     }
     if (err == ESP_OK) err = validate_books(array);
     if (err == ESP_OK) err = sort_shelf(s);
-    if (err == ESP_OK) { weread_shelf_clear(); s_shelf = s; load_checked(); }
+    if (err == ESP_OK) { weread_shelf_clear(); s_shelf = s; s_counts_dirty = false; shelf_index_rebuild(); load_checked(); }
     else cJSON_Delete(s);
     return err;
 }
@@ -361,7 +569,6 @@ static int js_get(wr_jstream_t *s) {
     else ++s->buf_pos;
     return c;
 }
-
 static int js_skip_ws(wr_jstream_t *s) {
     for (;;) {
         int c = js_peek(s);
@@ -953,7 +1160,6 @@ esp_err_t weread_shelf_sync(bool full) { WR_MEMORY_SCOPE;
         }
         return err;
     }
-
     if (err == ESP_OK && full && !ctx.has_books) err = ESP_ERR_INVALID_RESPONSE;
 
     // 增量同步且确认有变更时，再基于旧书架合并；无变更路径零克隆。
@@ -963,11 +1169,13 @@ esp_err_t weread_shelf_sync(bool full) { WR_MEMORY_SCOPE;
         if (!merged) {
             err = ESP_ERR_NO_MEM;
         } else {
+            cJSON **m_idx = obj_idx_build(merged);
             cJSON *in_b;
             cJSON_ArrayForEach(in_b, ctx.books) {
-                err = merge_book(merged, in_b);
+                err = merge_book_idx(merged, m_idx, in_b);
                 if (err != ESP_OK) break;
             }
+            free(m_idx);
             if (err == ESP_OK) {
                 cJSON_ReplaceItemInObjectCaseSensitive(next, "books", merged);
                 ctx.books = merged;
@@ -987,15 +1195,23 @@ esp_err_t weread_shelf_sync(bool full) { WR_MEMORY_SCOPE;
             err = apply_progress_entry(ctx.books, p_entry);
             if (err != ESP_OK) break;
         }
-        // 仅当 full 同步时，若旧书架有同一本书的 readingProgress 而新响应省略了它，保留旧进度。
-        // During full sync, preserve cached readingProgress for retained books if the response omitted it.
+        // 仅当 full 同步时，保留旧书架已缓存的 readingProgress（若新响应省略）及未改版书目的本地缓存章数。
+        // During full sync, preserve cached readingProgress (if omitted) and local chapter counts when bookVersion is unchanged.
         if (err == ESP_OK && full && had_owner) {
             cJSON *new_b;
             cJSON_ArrayForEach(new_b, ctx.books) {
-                if (cJSON_GetObjectItemCaseSensitive(new_b, "readingProgress")) continue;
-                const cJSON *old_b = find(books(s_shelf), item_id(new_b));
-                const cJSON *old_p = old_b ? cJSON_GetObjectItemCaseSensitive(old_b, "readingProgress") : NULL;
-                if (old_p && !wr_set_copy(new_b, "readingProgress", old_p)) { err = ESP_ERR_NO_MEM; break; }
+                const cJSON *old_b = find_shelf(item_id(new_b));
+                if (!old_b) continue;
+                if (!cJSON_GetObjectItemCaseSensitive(new_b, "readingProgress")) {
+                    const cJSON *old_p = cJSON_GetObjectItemCaseSensitive(old_b, "readingProgress");
+                    if (old_p && !wr_set_copy(new_b, "readingProgress", old_p)) { err = ESP_ERR_NO_MEM; break; }
+                }
+                if (number(old_b, "bookVersion") == number(new_b, "bookVersion")) {
+                    const cJSON *old_c = cJSON_GetObjectItemCaseSensitive(old_b, "cachedChapters");
+                    const cJSON *old_t = cJSON_GetObjectItemCaseSensitive(old_b, "totalChapters");
+                    if (old_c && !wr_set_copy(new_b, "cachedChapters", old_c)) { err = ESP_ERR_NO_MEM; break; }
+                    if (old_t && !wr_set_copy(new_b, "totalChapters", old_t)) { err = ESP_ERR_NO_MEM; break; }
+                }
             }
         }
     }
@@ -1013,10 +1229,8 @@ esp_err_t weread_shelf_sync(bool full) { WR_MEMORY_SCOPE;
     if (err == ESP_OK) err = sort_shelf(next);
     if (err == ESP_OK) err = persist(next);
     if (err == ESP_OK) {
-        cJSON_Delete(s_shelf);
-        s_shelf = next;
+        commit_shelf_tree(next);
         next = NULL;
-        s_checked_at = s_checked_key = 0;
         s_sync_done = s_sync_total = (size_t)cJSON_GetArraySize(books(s_shelf));
         s_sync_skipped = 0;
     }
@@ -1035,6 +1249,7 @@ esp_err_t weread_shelf_refresh_book(const char *id) { WR_MEMORY_SCOPE;
     {
         WR_GUARD;
         if (!wr_valid_id(id) || !wr_owner_matches(s_shelf)) return ESP_ERR_INVALID_ARG;
+        if (!weread_auth_is_authenticated()) return ESP_ERR_INVALID_STATE;
         if (!weread_client_url_encode(id, enc_id, sizeof(enc_id))) return ESP_ERR_INVALID_SIZE;
         int n = snprintf(url, sizeof(url), "%s/book/info?bookId=%s&myzy=1", weread_client_get_base_url(), enc_id);
         if (n < 0 || (size_t)n >= sizeof(url)) return ESP_ERR_INVALID_SIZE;
@@ -1069,7 +1284,7 @@ esp_err_t weread_shelf_refresh_book(const char *id) { WR_MEMORY_SCOPE;
         return ESP_ERR_NO_MEM;
     }
 
-    cJSON *next = cJSON_Duplicate(s_shelf, true);
+    cJSON *next = clone_shelf_shallow(s_shelf);
     err = next ? ESP_OK : ESP_ERR_NO_MEM;
     if (err == ESP_OK) err = merge_book(books(next), book);
     if (err == ESP_OK && cJSON_GetArraySize(books(next)) > WEREAD_SHELF_LIMIT) err = ESP_ERR_INVALID_SIZE;
@@ -1077,8 +1292,7 @@ esp_err_t weread_shelf_refresh_book(const char *id) { WR_MEMORY_SCOPE;
     if (err == ESP_OK) err = sort_shelf(next);
     if (err == ESP_OK) err = persist(next);
     if (err == ESP_OK) {
-        cJSON_Delete(s_shelf);
-        s_shelf = next;
+        commit_shelf_tree(next);
         next = NULL;
     }
     cJSON_Delete(next);
