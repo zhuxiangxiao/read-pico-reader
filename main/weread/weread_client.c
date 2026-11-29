@@ -1219,7 +1219,10 @@ static esp_err_t dl_sink_write(wr_dl_sink_t *s, const void *data, size_t n) {
             if (new_cap < need) new_cap = need;
             if (new_cap > s->mem_limit + 1u) new_cap = s->mem_limit + 1u;
             uint8_t *next = wr_realloc(s->buf, new_cap);
-            if (!next) return ESP_ERR_NO_MEM;
+            if (!next) {
+                if (!s->open_spill) return ESP_ERR_NO_MEM;
+                goto spill;
+            }
             s->buf = next;
             s->cap = new_cap;
         }
@@ -1228,6 +1231,7 @@ static esp_err_t dl_sink_write(wr_dl_sink_t *s, const void *data, size_t n) {
         s->buf[s->len] = 0;
         return ESP_OK;
     }
+spill:
     if (!s->open_spill) return ESP_ERR_INVALID_SIZE;
     s->spill = s->open_spill(s->spill_ctx);
     if (!s->spill) return ESP_FAIL;

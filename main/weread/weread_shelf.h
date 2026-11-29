@@ -41,6 +41,7 @@ esp_err_t weread_shelf_snapshot(weread_shelf_item_t **out,size_t *count);
 bool weread_shelf_find(const char *book_id, weread_book_t *out);
 uint32_t weread_shelf_book_version(const char *id);
 esp_err_t weread_shelf_set_version(const char *id,uint32_t version);
+esp_err_t weread_shelf_set_format(const char *id,const char *format);
 /// 更新已加载书架中单本书的本地缓存章节数与总章节数并原子落盘。
 /// Update local cached/total chapter counts for one book in the loaded shelf and persist atomically.
 esp_err_t weread_shelf_set_chapter_counts(const char *book_id, uint16_t cached, uint16_t total);

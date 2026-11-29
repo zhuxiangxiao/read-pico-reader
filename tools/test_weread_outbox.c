@@ -15,10 +15,10 @@
 
 static const char *id="outbox_book";
 static weread_progress_t cloud={.chapter_uid=1,.chapter_index=1,.chapter_offset=10,.progress=10,.book_version=100};
-static unsigned writes,time_writes,reads,fail_write,write_count;
+static unsigned writes,time_writes,reads,fail_write,write_count,feature_calls;
 static uint32_t last_sent_reading_time;
 static int64_t last_hour_min, last_hour_max;
-static bool armed,network_fail,empty_ack,cancelled,cloud_incomplete;
+static bool armed,network_fail,empty_ack,cancelled,cloud_incomplete,cloud_unread_zero,fail_first_feature;
 static bool cancel_query(void *unused){(void)unused;return cancelled;}
 static unsigned block_stage,entered;
 static bool release_request;
@@ -51,8 +51,11 @@ static esp_err_t transport(const char *url,const char *method,const char *header
         block(1);
     }else if(strstr(url,"/book/getProgress")){
         if(cloud_incomplete)snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{}}",id);
+        else if(cloud_unread_zero)snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{\"chapterUid\":0,\"chapterIdx\":0,\"chapterOffset\":0,\"progress\":0}}",id);
         else snprintf(response,sizeof(response),"{\"bookId\":\"%s\",\"book\":{\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":%u,\"progress\":%u}}",id,cloud.chapter_uid,cloud.chapter_index,cloud.chapter_offset,cloud.progress);
     }else if(strstr(url,"/feature")){
+        ++feature_calls;
+        if(fail_first_feature){fail_first_feature=false;return ESP_ERR_TIMEOUT;}
         snprintf(response,sizeof(response),"{\"feature\":{\"guest_token\":\"outbox_gt\"}}");
     }else if(strstr(url,"/config")){
         snprintf(response,sizeof(response),"{\"token\":\"outbox_ct\"}");
@@ -292,6 +295,22 @@ int main(int argc,char **argv){
         assert(writes==1&&time_writes==2&&cloud.chapter_offset==15);
         assert(last_sent_reading_time==10);
         assert(!p.dirty&&!p.position_pending&&!p.time_pending&&p.reading_time==0&&p.overflow_time==0);
+    }else if(!strcmp(argv[2],"unread-zero")){
+        assert(weread_progress_load(id,&p)==ESP_OK);p.base_uid=p.base_index=p.base_offset=0;
+        assert(weread_progress_checkpoint(id,&p)==ESP_OK);cloud_unread_zero=true;
+        assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&writes==1&&!p.dirty);
+    }else if(!strcmp(argv[2],"time-same-fail")){
+        cloud.chapter_offset=20;empty_ack=true;
+        assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_ERR_INVALID_RESPONSE);
+        assert(p.dirty&&p.reading_time==5&&p.retry_count==1&&time_writes==1);
+        empty_ack=false;
+        assert(weread_progress_outbox_report_ex(id,90001,1700000201,true,&p)==ESP_OK);
+        assert(!p.dirty&&p.reading_time==0&&time_writes==2);
+    }else if(!strcmp(argv[2],"feature-recover")){
+        fail_first_feature=true;feature_calls=0;
+        assert(weread_progress_outbox_report(id,90000,1700000200,&p)==ESP_OK&&feature_calls==1&&!p.dirty);
+        move(30,2);
+        assert(weread_progress_outbox_report(id,90001,1700000265,&p)==ESP_OK&&feature_calls==2&&!p.dirty);
     }else assert(false);
     weread_progress_outbox_reset();weread_shelf_clear();puts(argv[2]);return 0;
 }

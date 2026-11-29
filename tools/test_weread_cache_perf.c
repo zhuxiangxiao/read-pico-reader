@@ -69,6 +69,9 @@ static bool s_bitmap_appended;
 static bool s_bitmap_reordered;
 static bool s_tar_injected;
 static uint32_t s_cur_version = 100;
+static uint32_t s_cloud_prog_uid = 0;
+static uint32_t s_cloud_prog_idx = 1;
+static const char *s_mock_info_format = NULL;
 
 static void drain_worker(void) {
     uint64_t deadline = wall_ms() + 8000;
@@ -195,7 +198,8 @@ static esp_err_t mock_request(const char *url, const char *method, const char *h
             "{\"bookId\":\"perf_yield\",\"title\":\"Yield\",\"format\":\"epub\",\"bookVersion\":100},"
             "{\"bookId\":\"perf_css\",\"title\":\"Css\",\"format\":\"epub\",\"bookVersion\":100},"
             "{\"bookId\":\"perf_mix\",\"title\":\"Mixed40\",\"format\":\"txt\",\"bookVersion\":100},"
-            "{\"bookId\":\"perf_prev\",\"title\":\"PrevSample\",\"format\":\"txt\",\"bookVersion\":100}"
+            "{\"bookId\":\"perf_prev\",\"title\":\"PrevSample\",\"format\":\"txt\",\"bookVersion\":100},"
+            "{\"bookId\":\"perf_fmt\",\"title\":\"MissingFmt\",\"format\":null,\"bookVersion\":100}"
             "]}", (unsigned)s_cur_version);
     } else if (strstr(url, "/book/chapterInfos")) {
         if (s_scenario == SCENARIO_MIXED_40 || s_scenario == SCENARIO_LEGACY_PREV_AND_SAMPLE) {
@@ -279,15 +283,21 @@ static esp_err_t mock_request(const char *url, const char *method, const char *h
                 "]}]}");
         }
     } else if (strstr(url, "/book/info")) {
-        snprintf(json, sizeof(json), "{\"bookVersion\":%u}", (unsigned)s_cur_version);
+        if (s_mock_info_format) {
+            snprintf(json, sizeof(json), "{\"bookVersion\":%u,\"format\":\"%s\"}", (unsigned)s_cur_version, s_mock_info_format);
+        } else {
+            snprintf(json, sizeof(json), "{\"bookVersion\":%u}", (unsigned)s_cur_version);
+        }
     } else if (strstr(url, "/book/getProgress")) {
-        uint32_t puid = s_scenario == SCENARIO_BITMAP ? 20 :
+        uint32_t puid = s_cloud_prog_uid ? s_cloud_prog_uid :
+                        s_scenario == SCENARIO_BITMAP ? 20 :
                         s_scenario == SCENARIO_RESUME_SCAN ? 30 :
                         (s_scenario == SCENARIO_MIXED_40 || s_scenario == SCENARIO_LEGACY_PREV_AND_SAMPLE) ? 101 :
                         (s_scenario == SCENARIO_FG_YIELD || s_scenario == SCENARIO_IDLE_SAVE) ? 40 : 10;
+        uint32_t pidx = s_cloud_prog_uid ? s_cloud_prog_idx : 1u;
         snprintf(json, sizeof(json),
-            "{\"book\":{\"chapterUid\":%u,\"chapterIdx\":1,\"chapterOffset\":0,\"progress\":0,\"bookVersion\":%u}}",
-            (unsigned)puid, (unsigned)s_cur_version);
+            "{\"book\":{\"chapterUid\":%u,\"chapterIdx\":%u,\"chapterOffset\":0,\"progress\":0,\"bookVersion\":%u}}",
+            (unsigned)puid, (unsigned)pidx, (unsigned)s_cur_version);
     } else if (strstr(url, "/feature")) {
         snprintf(json, sizeof(json), "{\"feature\":{\"guest_token\":\"mock_gt\"}}");
     } else if (strstr(url, "/config")) {
@@ -532,6 +542,16 @@ static void test_cached_bitmap_and_resumable_scan(void) {
     open_and_begin("weread://perf_bit", sim + 400);
     weread_reader_cached_progress(&cached, &total);
     assert(cached == 4 && total == 6);
+    // Cloud jump to uncached chapter 24 (index 4) downloads & validates chapter AND marks bitmap bit cached before ready
+    assert(!weread_reader_cached("weread://perf_bit", 4));
+    s_cloud_prog_uid = 24;
+    s_cloud_prog_idx = 5;
+    assert(weread_runtime_start(WR_JOB_CLOUD_SYNC, "perf_bit", "20"));
+    drain_worker();
+    s_cloud_prog_uid = 0;
+    s_cloud_prog_idx = 1;
+    assert(weread_reader_cached("weread://perf_bit", 4));
+    book_weread_clear_prepared();
     weread_reader_end(sim + 500);
     book_weread_close();
 
@@ -544,9 +564,18 @@ static void test_cached_bitmap_and_resumable_scan(void) {
     weread_reader_end(sim + 700);
     book_weread_close();
 
+    // Verify missing book format from shelf/sync is populated cleanly from /book/info on open
+    assert(weread_shelf_sync(true) == ESP_OK);
+    weread_book_t fmt_bk = {0};
+    assert(weread_shelf_find("perf_fmt", &fmt_bk) && fmt_bk.format[0] == 0);
+    s_mock_info_format = "txt";
+    weread_progress_t fmt_cloud = {0};
+    assert(weread_progress_fetch_version("perf_fmt", &fmt_cloud, NULL, NULL) == ESP_OK);
+    s_mock_info_format = NULL;
+    assert(weread_shelf_find("perf_fmt", &fmt_bk) && !strcmp(fmt_bk.format, "txt"));
+
     // Verify WR_JOB_CACHE_BOOK unlinks stale S/CACHED.BIN when downloading remaining chapters
     assert(file_exists(bin_path));
-    assert(weread_shelf_sync(true) == ESP_OK);
     assert(weread_runtime_start(WR_JOB_CACHE_BOOK, "perf_bit", "shelf_cache"));
     drain_worker();
     assert(!file_exists(bin_path));

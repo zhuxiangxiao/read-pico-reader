@@ -1069,7 +1069,14 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     cJSON *urls = tars ? cJSON_GetObjectItemCaseSensitive(tars, "urls") : NULL;
     bool has_tars = urls && urls->child != NULL;
     if (err == ESP_OK && has_tars) {
-        err = wr_write_json(tar_path, tars);
+        cJSON_DeleteItemFromObjectCaseSensitive(tars, "bookVersion");
+        cJSON_DeleteItemFromObjectCaseSensitive(tars, "synckey");
+        if (!cJSON_AddNumberToObject(tars, "bookVersion", (double)merged.book_version) ||
+            !cJSON_AddNumberToObject(tars, "synckey", (double)merged.synckey)) {
+            err = ESP_ERR_NO_MEM;
+        } else {
+            err = wr_write_json(tar_path, tars);
+        }
     }
     if (err == ESP_OK) {
         const weread_auth_session_t *session = weread_auth_get_current_session();
@@ -1097,6 +1104,37 @@ static esp_err_t sync_toc(const char *id, uint32_t expected, weread_toc_t *out) 
     return err;
 }
 
+static bool toc_header_matches_tars(const char *book_id, const cJSON *tars) {
+    uint64_t tar_ver = 0, tar_key = 0;
+    bool has_ver = wr_uint(tars, "bookVersion", &tar_ver);
+    bool has_key = wr_uint(tars, "synckey", &tar_key);
+    if (!has_ver && !has_key) return true;
+    char toc_path[512], toc_prev[528];
+    if (wr_cache_path(book_id, "chapters.json", toc_path, sizeof(toc_path)) != ESP_OK) return false;
+    FILE *f = fopen(toc_path, "rb");
+    if (!f && snprintf(toc_prev, sizeof(toc_prev), "%s.previous", toc_path) < (int)sizeof(toc_prev)) {
+        f = fopen(toc_prev, "rb");
+    }
+    if (!f) return false;
+    char hdr[320];
+    size_t n = fread(hdr, 1, sizeof(hdr) - 1u, f);
+    fclose(f);
+    hdr[n] = 0;
+    const char *kp = has_key ? strstr(hdr, "\"synckey\":") : NULL;
+    const char *vp = has_ver ? strstr(hdr, "\"bookVersion\":") : NULL;
+    if (has_key) {
+        if (!kp) return false;
+        unsigned long long toc_key = strtoull(kp + 10, NULL, 10);
+        if (toc_key != (unsigned long long)tar_key) return false;
+    }
+    if (has_ver) {
+        if (!vp) return false;
+        unsigned long long toc_ver = strtoull(vp + 14, NULL, 10);
+        if (toc_ver != (unsigned long long)tar_ver) return false;
+    }
+    return true;
+}
+
 bool weread_toc_chapter_tar(const char *book_id, uint32_t uid, char *out_url, size_t cap) { WR_GUARD;
     if (!out_url || !cap || !wr_valid_id(book_id) || !uid) return false;
     out_url[0] = 0;
@@ -1111,11 +1149,19 @@ bool weread_toc_chapter_tar(const char *book_id, uint32_t uid, char *out_url, si
         cJSON *tars = NULL;
         esp_err_t err = wr_read_json(tar_path, &tars);
         if (err == ESP_ERR_NO_MEM) return false;
+        if (err == ESP_OK && wr_owner_matches(tars) && !toc_header_matches_tars(book_id, tars)) {
+            cJSON_Delete(tars);
+            tars = NULL;
+            char tar_prev[528];
+            err = snprintf(tar_prev, sizeof(tar_prev), "%s.previous", tar_path) < (int)sizeof(tar_prev)
+                ? wr_read_json_primary(tar_prev, &tars) : ESP_ERR_NOT_FOUND;
+            if (err == ESP_ERR_NO_MEM) return false;
+        }
         wr_copy(s_tar_cache.book_id, sizeof(s_tar_cache.book_id), book_id);
         wr_copy(s_tar_cache.vid, sizeof(s_tar_cache.vid), session->vid);
         wr_copy(s_tar_cache.root, sizeof(s_tar_cache.root), root);
         s_tar_cache.valid = true;
-        if (err == ESP_OK && wr_owner_matches(tars)) {
+        if (err == ESP_OK && wr_owner_matches(tars) && toc_header_matches_tars(book_id, tars)) {
             s_tar_cache.tars = tars;
             s_tar_cache.absent = false;
         } else {

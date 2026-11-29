@@ -37,22 +37,44 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/idf_additions.h"
 static TaskHandle_t s_task;
 static StaticQueue_t s_queue_storage;
 static QueueHandle_t s_queue;
 static uint8_t s_queue_byte;
+static StaticSemaphore_t s_bitmap_io_buf;
+static SemaphoreHandle_t s_bitmap_io_mutex;
 #else
 #include <pthread.h>
 static pthread_t s_thread;
 static bool s_joinable, s_dispatch;
 static pthread_mutex_t s_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_queue_cond = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t s_bitmap_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 static atomic_bool s_busy, s_done, s_cancel, s_alive, s_fg_io_busy;
 static atomic_uint_fast64_t s_deadline, s_live_pos, s_fg_input_ms;
 static atomic_bool s_live_valid, s_cloud_jump_ready, s_book_cache_bits_ready;
-static atomic_uint_fast32_t s_sync_downloading_uid, s_prefetch_downloading_uid, s_adopting_prefetch_uid, s_cached_count, s_total_count, s_offline_ahead;
+static atomic_uint_fast32_t s_sync_downloading_uid, s_prefetch_downloading_uid, s_adopting_prefetch_uid, s_cached_count, s_total_count, s_offline_ahead, s_book_cache_gen;
+static void bitmap_io_lock(void) {
+#if defined(ESP_PLATFORM)
+    if (!s_bitmap_io_mutex) {
+        WR_GUARD;
+        if (!s_bitmap_io_mutex) s_bitmap_io_mutex = xSemaphoreCreateMutexStatic(&s_bitmap_io_buf);
+    }
+    if (s_bitmap_io_mutex) xSemaphoreTake(s_bitmap_io_mutex, portMAX_DELAY);
+#else
+    pthread_mutex_lock(&s_bitmap_io_mutex);
+#endif
+}
+static void bitmap_io_unlock(void) {
+#if defined(ESP_PLATFORM)
+    if (s_bitmap_io_mutex) xSemaphoreGive(s_bitmap_io_mutex);
+#else
+    pthread_mutex_unlock(&s_bitmap_io_mutex);
+#endif
+}
 static bool s_configured;
 static atomic_bool s_owns_network;
 static unsigned s_cache_epoch;
@@ -356,6 +378,8 @@ static void snapshot(void) {
 }
 static esp_err_t cover_job(const char *url);
 static void book_cache_init(const char *id);
+static void book_cache_mark(const char *id, size_t idx, bool cached);
+static uint32_t book_cache_uid_for(const char *id, size_t idx, size_t *total_out);
 static bool cloud_ahead_of_live(const weread_progress_t *cloud) {
     if (!cloud || !cloud->chapter_uid || !atomic_load(&s_live_valid)) return false;
     uint64_t pos = atomic_load(&s_live_pos);
@@ -407,16 +431,20 @@ static esp_err_t cloud_sync_job(void) { WR_MEMORY_SCOPE;
     if (err != ESP_OK || !toc.count) { weread_toc_free(&toc); return err != ESP_OK ? err : ESP_ERR_NOT_FOUND; }
     uint32_t uid = cloud.chapter_uid;
     bool exists = false, moved = false;
+    size_t jump_idx = SIZE_MAX;
     for (size_t i = 0; i < toc.count; ++i) if (toc.chapters[i].uid == uid) {
         exists = true; moved = cloud.chapter_index && cloud.chapter_index != toc.chapters[i].index;
+        jump_idx = i;
     }
     if ((uid && (!exists || moved)) || last_chapter > toc.chapters[toc.count - 1].index) {
         weread_toc_free(&toc);
         err = weread_toc_prepare(s_work.id, true, fresh_version, &toc);
         if (err != ESP_OK || !toc.count) { weread_toc_free(&toc); return err != ESP_OK ? err : ESP_ERR_NOT_FOUND; }
         exists = moved = false;
+        jump_idx = SIZE_MAX;
         for (size_t i = 0; i < toc.count; ++i) if (toc.chapters[i].uid == uid) {
             exists = true; moved = cloud.chapter_index && cloud.chapter_index != toc.chapters[i].index;
+            jump_idx = i;
         }
         if (moved) { weread_toc_free(&toc); return WEREAD_ERR_POSITION; }
     }
@@ -443,6 +471,9 @@ static esp_err_t cloud_sync_job(void) { WR_MEMORY_SCOPE;
         err = book_weread_prepare_open(s_work.id);
         if (err == ESP_OK)
             err = book_weread_validate_prepared(s_work.id, uid, cloud.chapter_index, cloud.chapter_offset, &cloud.book_version);
+    }
+    if (err == ESP_OK && jump_idx != SIZE_MAX && book_cache_uid_for(s_work.id, jump_idx, NULL) == uid) {
+        book_cache_mark(s_work.id, jump_idx, true);
     }
     {
         WR_GUARD;
@@ -850,6 +881,7 @@ static void book_cache_refresh_ahead_locked(size_t chapter) {
 
 static void book_cache_clear(void) {
     WR_GUARD;
+    atomic_fetch_add(&s_book_cache_gen, 1);
     free(s_book_cache.uids); free(s_book_cache.bits); free(s_book_cache.blocked_bits);
     memset(&s_book_cache, 0, sizeof(s_book_cache));
     weread_chapter_set_legacy_flat_absent(NULL, false);
@@ -860,6 +892,7 @@ static void book_cache_clear(void) {
 }
 static void book_cache_init(const char *id) {
     WR_GUARD;
+    atomic_fetch_add(&s_book_cache_gen, 1);
     free(s_book_cache.uids); free(s_book_cache.bits); free(s_book_cache.blocked_bits);
     memset(&s_book_cache, 0, sizeof(s_book_cache));
     weread_chapter_set_legacy_flat_absent(NULL, false);
@@ -927,17 +960,21 @@ static void book_cache_clear_blocked(const char *id) {
     memset(s_book_cache.blocked_bits, 0, s_book_cache.bits_bytes);
 }
 static void unlink_cached_bitmap(const char *id) {
+    atomic_fetch_add(&s_book_cache_gen, 1);
     char path[512], prev[528];
     const char *names[] = {"S/CACHED.BIN", "CACHED.BIN"};
+    bitmap_io_lock();
     for (size_t i = 0; i < 2; ++i) {
         if (wr_cache_path(id, names[i], path, sizeof(path)) != ESP_OK) continue;
         unlink(path);
         if (snprintf(prev, sizeof(prev), "%s.previous", path) < (int)sizeof(prev)) unlink(prev);
     }
+    bitmap_io_unlock();
 }
 static void book_cache_invalidate(const char *id) {
     WR_GUARD;
     if (!id || strcmp(s_book_cache.id, id)) return;
+    atomic_fetch_add(&s_book_cache_gen, 1);
     if (s_book_cache.uids) for (size_t i = 0; i < s_book_cache.total; ++i) s_book_cache.uids[i] = book_weread_uid(i);
     if (s_book_cache.bits && s_book_cache.bits_bytes) memset(s_book_cache.bits, 0, s_book_cache.bits_bytes);
     if (s_book_cache.blocked_bits && s_book_cache.bits_bytes) memset(s_book_cache.blocked_bits, 0, s_book_cache.bits_bytes);
@@ -1049,6 +1086,8 @@ static esp_err_t book_cache_save_bitmap(const char *id) {
     char path[512];
     uint8_t *buf = NULL;
     size_t payload_bytes = 0, snap_total = 0;
+    unsigned snap_dirty = 0;
+    uint32_t snap_gen = 0;
     {
         WR_GUARD;
         if (!id || strcmp(s_book_cache.id, id) || !s_book_cache.scanned || !s_book_cache.total ||
@@ -1060,6 +1099,8 @@ static esp_err_t book_cache_save_bitmap(const char *id) {
         buf = wr_alloc(payload_bytes);
         if (!buf) return ESP_ERR_NO_MEM;
         snap_total = s_book_cache.total;
+        snap_dirty = s_book_cache.dirty_marks;
+        snap_gen = atomic_load(&s_book_cache_gen);
         wr_cache_bitmap_header_t hdr = {0};
         hdr.magic = WR_CACHE_BITMAP_MAGIC;
         hdr.book_version = s_book_cache.book_version;
@@ -1072,11 +1113,19 @@ static esp_err_t book_cache_save_bitmap(const char *id) {
         hdr.crc32 = (uint32_t)crc32(0L, buf, (uInt)payload_bytes);
         memcpy(buf, &hdr, sizeof(hdr));
     }
-    esp_err_t err = wr_write_bytes(path, buf, payload_bytes);
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    bitmap_io_lock();
+    if (atomic_load(&s_book_cache_gen) == snap_gen) {
+        err = wr_write_bytes(path, buf, payload_bytes);
+    }
+    bitmap_io_unlock();
     free(buf);
     if (err == ESP_OK) {
         WR_GUARD;
-        if (!strcmp(s_book_cache.id, id) && s_book_cache.total == snap_total) s_book_cache.dirty_marks = 0;
+        if (atomic_load(&s_book_cache_gen) == snap_gen &&
+            !strcmp(s_book_cache.id, id) && s_book_cache.total == snap_total) {
+            s_book_cache.dirty_marks = s_book_cache.dirty_marks >= snap_dirty ? s_book_cache.dirty_marks - snap_dirty : 0u;
+        }
     }
     return err;
 }

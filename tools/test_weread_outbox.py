@@ -22,7 +22,7 @@ env=dict(os.environ,ASAN_OPTIONS='abort_on_error=1:halt_on_error=1',UBSAN_OPTION
 with tempfile.TemporaryDirectory(prefix='weread-outbox-restart-') as cache:
     for mode in ('produce','recover'):
         subprocess.run([str(build/'test'),cache,mode],env=env,check=True,timeout=15)
-for mode in ('merge','fetch-race','session','owner','media','cancel','conflict','version','unknown-version','reselect','backoff-cap','backoff','ack-write','local-write','accounts','archive-write','active-write','unsafe-owner','incomplete-cloud','corrupt-json','corrupt-owned','corrupt-both','corrupt-foreign','corrupt-previous','corrupt-missing','bound-old','bound-zero','bound-new','legacy','time-cap'):
+for mode in ('merge','fetch-race','session','owner','media','cancel','conflict','version','unknown-version','reselect','backoff-cap','backoff','ack-write','local-write','accounts','archive-write','active-write','unsafe-owner','incomplete-cloud','corrupt-json','corrupt-owned','corrupt-both','corrupt-foreign','corrupt-previous','corrupt-missing','bound-old','bound-zero','bound-new','legacy','time-cap','unread-zero','time-same-fail','feature-recover'):
     with tempfile.TemporaryDirectory(prefix=f'weread-outbox-{mode}-') as cache:
         subprocess.run([str(build/'test'),cache,mode],env=env,check=True,timeout=15)
 for allocation in range(500):

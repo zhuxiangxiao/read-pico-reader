@@ -452,6 +452,22 @@ esp_err_t weread_shelf_set_version(const char *id,uint32_t version){WR_GUARD;
     }else{cJSON_Delete(old);cJSON_Delete(old_c);cJSON_Delete(old_t);}
     return err;
 }
+esp_err_t weread_shelf_set_format(const char *id,const char *format){WR_GUARD;
+    cJSON *book=wr_valid_id(id)&&wr_owner_matches(s_shelf)?find_shelf(id):NULL;
+    if(!book)return ESP_ERR_NOT_FOUND;
+    if(!format||(strcmp(format,"epub")!=0&&strcmp(format,"txt")!=0))return ESP_OK;
+    const char *cur=wr_string(book,"format");
+    if(cur&&!strcmp(cur,format))return ESP_OK;
+    cJSON *value=cJSON_CreateString(format);if(!value)return ESP_ERR_NO_MEM;
+    cJSON *old=cJSON_DetachItemFromObjectCaseSensitive(book,"format");
+    cJSON_AddItemToObjectCS(book,"format",value);
+    esp_err_t err=persist(s_shelf);
+    if(err!=ESP_OK){
+        cJSON_DeleteItemFromObjectCaseSensitive(book,"format");
+        if(old)cJSON_AddItemToObjectCS(book,"format",old);
+    }else{cJSON_Delete(old);}
+    return err;
+}
 bool weread_shelf_get_chapter_counts(const char *book_id, uint16_t *cached, uint16_t *total) { WR_GUARD;
     if (cached) *cached = 0;
     if (total) *total = 0;
