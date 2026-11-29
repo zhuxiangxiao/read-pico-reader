@@ -1193,8 +1193,12 @@ esp_err_t weread_shelf_sync(bool full) { WR_MEMORY_SCOPE;
             }
             free(m_idx);
             if (err == ESP_OK) {
-                cJSON_ReplaceItemInObjectCaseSensitive(next, "books", merged);
-                ctx.books = merged;
+                if (!cJSON_ReplaceItemInObjectCaseSensitive(next, "books", merged)) {
+                    cJSON_Delete(merged);
+                    err = ESP_ERR_NO_MEM;
+                } else {
+                    ctx.books = merged;
+                }
             } else {
                 cJSON_Delete(merged);
             }

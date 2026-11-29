@@ -1061,17 +1061,18 @@ static bool book_cache_try_load_bitmap(const char *id) {
                 for (size_t i = 0; i < s_book_cache.total; ++i) {
                     if (s_book_cache.bits[i >> 3u] & (uint8_t)(1u << (i & 7u))) ++cnt;
                 }
+                bool exact_total = (hdr.saved_total == s_book_cache.total);
                 s_book_cache.cached = cnt;
-                s_book_cache.scanned = true;
-                s_book_cache.legacy_done = true;
-                s_book_cache.legacy_next_idx = s_book_cache.total;
-                s_book_cache.legacy_absent = (hdr.flags & WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT) != 0;
-                s_book_cache.next_bucket = 256u;
-                s_book_cache.dirty_marks = hdr.saved_total < s_book_cache.total ? 1u : 0u;
+                s_book_cache.scanned = exact_total;
+                s_book_cache.legacy_done = exact_total;
+                s_book_cache.legacy_next_idx = exact_total ? s_book_cache.total : 0u;
+                s_book_cache.legacy_absent = exact_total && ((hdr.flags & WR_CACHE_BITMAP_FLAG_LEGACY_ABSENT) != 0);
+                s_book_cache.next_bucket = exact_total ? 256u : 0u;
+                s_book_cache.dirty_marks = exact_total ? 0u : 1u;
                 atomic_store(&s_cached_count, cnt);
                 book_cache_refresh_ahead_locked(s_reader.chapter);
-                weread_chapter_set_legacy_flat_absent(id, s_book_cache.legacy_absent);
-                applied = true;
+                if (exact_total) weread_chapter_set_legacy_flat_absent(id, s_book_cache.legacy_absent);
+                applied = exact_total;
             }
         }
     }
@@ -1962,7 +1963,7 @@ static void consume_reader_result(void) {
         if (matching_rev || newer_ack) {
             s_reader.durable = s_result.local;
             s_reader.state = weread_progress_state(&s_result.local);
-            s_reader.retry = s_result.local.dirty && s_result.local.position_pending && !s_result.local.sync_conflict;
+            s_reader.retry = (s_reader.state == WR_PROGRESS_PENDING);
             if (s_result.error == ESP_OK) {
                 s_reader.rescued = false; s_reader.report_at = 0; s_reader.report_due = s_reader.last_tick + 60000;
             }
@@ -1988,7 +1989,7 @@ static void consume_reader_result(void) {
                 s_result.local.revision == s_reader.durable.revision) {
                 s_reader.durable = s_result.local;
                 s_reader.state = weread_progress_state(&s_result.local);
-                s_reader.retry = s_result.local.dirty && s_result.local.position_pending && !s_result.local.sync_conflict;
+                s_reader.retry = (s_reader.state == WR_PROGRESS_PENDING);
             }
         } else if (s_reader.active && weread_auth_is_authenticated() && !weread_auth_is_expired() &&
                    s_connect_timed_out && s_reader.cloud_sync_connect_timeouts < 1) {
@@ -2670,7 +2671,7 @@ bool weread_reader_poll_cloud_jump(const char *uri,size_t *chapter_out,uint32_t 
         book_weread_clear_prepared();
         if (weread_progress_rebase(s_reader.id,jump,jump->base_version,&s_reader.durable)==ESP_OK) {
             s_reader.state = weread_progress_state(&s_reader.durable);
-            s_reader.retry = s_reader.durable.dirty && s_reader.durable.position_pending && !s_reader.durable.sync_conflict;
+            s_reader.retry = (s_reader.state == WR_PROGRESS_PENDING);
         }
         return false;
     }
@@ -2846,8 +2847,7 @@ bool weread_reader_flush_for_lock(uint64_t now, uint32_t timeout_ms) {
         return !s_reader.retry && !s_reader.save_failed;
     }
     bool has_pending = s_reader.retry ||
-        (s_reader.durable_valid && s_reader.durable.dirty &&
-         s_reader.durable.position_pending && !s_reader.durable.sync_conflict);
+        (s_reader.durable_valid && weread_progress_state(&s_reader.durable) == WR_PROGRESS_PENDING);
     if (!has_pending) {
         weread_runtime_cancel_join();
         return true;
@@ -2883,8 +2883,7 @@ bool weread_reader_flush_for_lock(uint64_t now, uint32_t timeout_ms) {
         weread_runtime_result_free(&s_result);
     }
     has_pending = s_reader.retry ||
-        (s_reader.durable_valid && s_reader.durable.dirty &&
-         s_reader.durable.position_pending && !s_reader.durable.sync_conflict);
+        (s_reader.durable_valid && weread_progress_state(&s_reader.durable) == WR_PROGRESS_PENDING);
     if (!has_pending) return true;
     uint64_t elapsed = now_ms() - start;
     if (elapsed >= timeout_ms) {

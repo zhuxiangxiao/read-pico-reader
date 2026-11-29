@@ -4798,7 +4798,6 @@ static void render(app_ctx_t* ctx, uint8_t* fb) {
 #if defined(ESP_PLATFORM)
     bool wr_fg_scope __attribute__((cleanup(wr_fg_io_release))) = false;
     if (book_path_is_weread(s_path) && (s_view != READING || s_toolbar || s_reader_panel != READER_PANEL_NONE)) {
-        weread_reader_input(false);
         wr_fg_scope = wr_fg_io_enter();
     }
 #endif

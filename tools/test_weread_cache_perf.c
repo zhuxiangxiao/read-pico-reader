@@ -555,6 +555,17 @@ static void test_cached_bitmap_and_resumable_scan(void) {
     weread_reader_end(sim + 500);
     book_weread_close();
 
+    // Prefix bitmap (4/6) must still trigger a scan to reconcile cached suffix chapter 24 (5/6)
+    open_and_begin("weread://perf_bit", sim + 520);
+    weread_reader_cached_progress(&cached, &total);
+    assert(cached == 4 && total == 6);
+    assert(weread_runtime_start(WR_JOB_PREFETCH, "perf_bit", "scan"));
+    drain_worker();
+    weread_reader_cached_progress(&cached, &total);
+    assert(cached == 5 && total == 6);
+    weread_reader_end(sim + 550);
+    book_weread_close();
+
     // Reordered TOC rejects old prefix hash
     s_bitmap_reordered = true;
     assert(weread_toc_sync("perf_bit") == ESP_OK);
