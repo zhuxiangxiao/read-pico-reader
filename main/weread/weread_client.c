@@ -559,6 +559,14 @@ static bool http_pool_peer(const char *host, int port, char peer[48]) {
 }
 #endif
 #if defined(ESP_PLATFORM) || defined(WEREAD_USE_ESP_HTTP_CLIENT)
+#if defined(ESP_PLATFORM) || defined(WEREAD_TEST_ASYNC_HTTP)
+static const char *http_stable_common_name(const char *host) {
+    if (!host) return NULL;
+    if (!strcasecmp(host, "i.weread.qq.com")) return "i.weread.qq.com";
+    if (!strcasecmp(host, "res.weread.qq.com")) return "res.weread.qq.com";
+    return host;
+}
+#endif
 #include "weread_http_poll.inc"
 #endif
 #if defined(ESP_PLATFORM)
@@ -606,6 +614,7 @@ static esp_http_client_handle_t http_pool_take(const char *url, http_poll_t *pol
     poll->connections = 0;
     poll->header_restarts = 0;
     poll->connected = true;
+    poll->reused = true;
     poll->error = ESP_OK;
     poll->event_handler = cb;
     poll->event_ctx = cb_ctx;

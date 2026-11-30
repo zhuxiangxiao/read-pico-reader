@@ -206,6 +206,7 @@ python3 tools/weread_client_snapshot_host_test.py
 python3 tools/weread_client_cancel_cleanup_host_test.py
 python3 tools/weread_http_dns_host_test.py
 python3 tools/weread_http_poll_host_test.py
+python3 tools/weread_http_connect_stall_host_test.py
 python3 tools/test_weread_outbox.py
 python3 tools/test_weread_rescue.py
 python3 tools/weread_offline_host_test.py

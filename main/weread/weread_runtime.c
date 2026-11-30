@@ -1795,7 +1795,7 @@ static esp_err_t job_run(void) {
             break;
         case WR_JOB_QR: err = weread_auth_start_qr_login(s_result.uid, sizeof(s_result.uid), s_result.qr_url, sizeof(s_result.qr_url)); break;
         case WR_JOB_POLL: {
-            weread_qr_state_t state; char code[64];
+            weread_qr_state_t state = WEREAD_QR_STATE_ERROR; char code[WEREAD_CODE_MAX_LEN];
             err = weread_auth_poll_qr_login(s_work.value, &state, code, sizeof(code)); s_result.qr_state = state;
             if (err == ESP_OK && state == WEREAD_QR_STATE_CONFIRMED) {
                 err = weread_auth_exchange_code(code, NULL); if (err == ESP_OK) snapshot();

@@ -69,6 +69,7 @@ done
 
 echo "Running Fork OTA tooling host tests..."
 python3 tools/fork_ota_host_test.py
+python3 tools/esp_tls_async_host_test.py
 
 echo "Running board layer and selection consistency tests..."
 python3 tools/board_layer_host_test.py

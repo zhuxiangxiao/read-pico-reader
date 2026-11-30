@@ -63,7 +63,29 @@ static uint8_t s_order=1;
 enum { WR_FILTER_ALL = 0, WR_FILTER_READING, WR_FILTER_OFFLINE, WR_FILTER_UNREAD, WR_FILTER_FINISHED, WR_FILTER_COUNT };
 static uint8_t s_filter;
 static bool s_sort_menu,s_more_menu,s_filter_menu,s_key_mode;
+typedef enum { QR_BOX_NONE = 0, QR_BOX_EXPIRED, QR_BOX_CANCELLED, QR_BOX_FAILED } qr_box_state_t;
 static bool s_auth, s_auth_expired, s_force_qr, s_qr_expired, s_direct_open;
+static qr_box_state_t s_qr_box;
+static uint8_t s_poll_err_streak;
+static void set_qr_box(qr_box_state_t st) {
+    s_qr_box = st;
+    s_qr_expired = (st == QR_BOX_EXPIRED);
+    s_poll_err_streak = 0;
+}
+static bool qr_needs_refresh(void) { return s_qr_box != QR_BOX_NONE; }
+static const char *qr_error_message(esp_err_t err, bool encoded) {
+    (void)encoded;
+    if (err == ESP_OK) {
+#if defined(ESP_PLATFORM) || defined(WEREAD_TEST_QR_LAST_ERR)
+        if (ui_wifi_qr_last_error() == ESP_ERR_NO_MEM) return "内存不足，二维码生成失败";
+#endif
+        return "二维码编码失败，请刷新重试";
+    }
+    if (err == ESP_ERR_TIMEOUT) return "连接超时，请检查网络后刷新";
+    if (err == ESP_ERR_NO_MEM) return "内存不足，请稍后刷新重试";
+    if (err == ESP_ERR_INVALID_RESPONSE || err == ESP_ERR_INVALID_SIZE) return "服务返回异常，请刷新重试";
+    return "网络不可用，请检查 WiFi 后刷新";
+}
 static bool s_search, s_wifi, s_keep_network, s_wake, s_sync_after_init, s_init_pending;
 static bool s_clear, s_logout, s_jump_open, s_jump_drag, s_cache_mgmt, s_cache_mgmt_busy;
 static int s_jump_percent;
@@ -429,7 +451,7 @@ static void cache_mgmt_draw(uint8_t *fb) {
 }
 static void wifi_close(app_ctx_t *ctx) { if (s_wifi && app_transfer.on_exit) app_transfer.on_exit(ctx); s_wifi = false; }
 static void wifi_open(app_ctx_t *ctx) {
-    weread_runtime_stop(); ui_wifi_qr_clear(); s_uid[0]=s_qr[0]=0; s_qr_expired=false;
+    weread_runtime_stop(); ui_wifi_qr_clear(); s_uid[0]=s_qr[0]=0; set_qr_box(QR_BOX_NONE);
     s_more_sync=s_syncing=s_open_stage=false;
     s_wifi = true; app_transfer_request_wifi_setup(); if (app_transfer.on_enter) app_transfer.on_enter(ctx);
 }
@@ -440,7 +462,7 @@ static bool start(weread_job_t job, const char *id, const char *value) {
 static void enter_qr_login(const char *msg) {
     stop_job();
     s_force_qr = true;
-    s_qr_expired = false;
+    set_qr_box(QR_BOX_NONE);
     s_direct_open = false;
     s_uid[0] = s_qr[0] = 0;
     ui_wifi_qr_clear();
@@ -479,7 +501,8 @@ static void enter(app_ctx_t *ctx) {
     s_last_input=ctx->now_ms;s_sync_check=ctx->now_ms+1200;s_force_cover=false;
     s_preconnected=s_cover_warm=s_open_queued=false;s_warm_page=0;s_warm_slot=0;s_warm_direction=1;
     s_keep_network = s_wifi = s_search = s_clear = s_logout = s_auth = false;
-    s_auth_expired = s_force_qr = s_qr_expired = false;
+    s_auth_expired = s_force_qr = false;
+    set_qr_box(QR_BOX_NONE);
     s_direct_open = s_requested[0] != 0;
     s_filter_menu = s_jump_open = s_jump_drag = s_cache_mgmt = s_cache_mgmt_busy = false;
     s_cache_mgmt_note[0] = s_cache_book_title[0] = 0; s_cache_status_at = 0;
@@ -493,7 +516,8 @@ static void enter(app_ctx_t *ctx) {
 }
 static void leave(app_ctx_t *ctx) {
     s_open_queued=s_init_pending=s_open_stage=s_direct_open=false;
-    s_force_qr=s_qr_expired=s_filter_menu=s_jump_open=s_jump_drag=s_cache_mgmt=s_cache_mgmt_busy=false;
+    s_force_qr=s_filter_menu=s_jump_open=s_jump_drag=s_cache_mgmt=s_cache_mgmt_busy=false;
+    set_qr_box(QR_BOX_NONE);
     s_cache_status_at=0;probe_reset();
     wifi_close(ctx); ui_keyboard_end(); ui_wifi_qr_clear(); s_requested[0]=0;
     if (!s_keep_network) weread_runtime_stop(); else stop_job();
@@ -502,7 +526,8 @@ static void leave(app_ctx_t *ctx) {
 }
 static void media_lost(app_ctx_t *ctx) {
     s_open_queued=s_init_pending=s_open_stage=s_direct_open=false;
-    s_auth_expired=s_force_qr=s_qr_expired=s_filter_menu=s_jump_open=s_jump_drag=s_cache_mgmt=s_cache_mgmt_busy=false;
+    s_auth_expired=s_force_qr=s_filter_menu=s_jump_open=s_jump_drag=s_cache_mgmt=s_cache_mgmt_busy=false;
+    set_qr_box(QR_BOX_NONE);
     s_cache_status_at=0;probe_reset();
     wifi_close(ctx); weread_runtime_media_lost(); release_covers();
     free(s_books); s_books = NULL; free(s_matches); s_matches = NULL; s_count = s_visible = 0;
@@ -554,13 +579,15 @@ static void render(app_ctx_t *ctx,uint8_t *fb) {
             ui_text_vc(fb,342,107,34,"重新扫码登录",EPD_DRAW_ALIGN_CENTER,false);
         }
         if(s_qr[0])ui_wifi_qr_draw(fb,QR_AREA);
-        else if(s_qr_expired){
+        else if(qr_needs_refresh()){
             ui_fill_rect_fast(QR_AREA,UI_GRAY_WHITE,fb);
             ui_draw_control_frame(fb,QR_AREA,16,0x90);
-            ui_text_box(fb,ui_inset_rect(QR_AREA,24),32,"二维码已过期，点击刷新",EPD_DRAW_ALIGN_CENTER,false);
+            const char *box_text=s_qr_box==QR_BOX_EXPIRED?"二维码已过期，点击刷新":
+                                 s_qr_box==QR_BOX_CANCELLED?"已取消登录，点击刷新":"二维码获取失败，点击刷新";
+            ui_text_box(fb,ui_inset_rect(QR_AREA,24),32,box_text,EPD_DRAW_ALIGN_CENTER,false);
         }else ui_text_box(fb,(EpdRect){60,340,564,130},26,"正在准备扫码登录…",EPD_DRAW_ALIGN_CENTER,false);
-        ui_text_vc(fb,342,820,21,s_qr_expired?"点击二维码或下方按钮刷新":"请用微信扫码并在手机上确认登录",EPD_DRAW_ALIGN_CENTER,false);
-        ui_draw_button(fb,MAIN_ACTION,"连接 WiFi",false);ui_draw_button(fb,SIDE_ACTION,(s_qr[0]||s_qr_expired)?"刷新二维码":"扫码登录",false);return;
+        ui_text_vc(fb,342,820,21,qr_needs_refresh()?"点击二维码或下方按钮刷新":"请用微信扫码并在手机上确认登录",EPD_DRAW_ALIGN_CENTER,false);
+        ui_draw_button(fb,MAIN_ACTION,"连接 WiFi",false);ui_draw_button(fb,SIDE_ACTION,(s_qr[0]||qr_needs_refresh())?"刷新二维码":"扫码登录",false);return;
     }
     EpdRect more={420,94,92,54};ui_fill_round_rect(fb,more,18,UI_GRAY_WHITE);ui_draw_control_frame(fb,more,18,0x70);
     ui_text_vc(fb,466,121,20,"更多",EPD_DRAW_ALIGN_CENTER,false);
@@ -769,12 +796,12 @@ static app_redraw_t gesture(app_ctx_t *ctx,const ui_gesture_event_t *e) {
     }
     if(show_qr_view()){
         if(offline_readonly()&&y<160&&x<160){
-            stop_job();s_force_qr=false;s_qr_expired=false;s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
+            stop_job();s_force_qr=false;set_qr_box(QR_BOX_NONE);s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
             message("登录已过期，可读已缓存书；点「更多」重新扫码");return APP_REDRAW_PAGE;
         }
         if(ui_rect_hit(MAIN_ACTION,x,y)){wifi_open(ctx);return APP_REDRAW_PAGE;}
-        if(ui_rect_hit(SIDE_ACTION,x,y)||(!s_qr[0]&&ui_rect_hit(QR_AREA,x,y))){
-            stop_job();s_uid[0]=s_qr[0]=0;s_qr_expired=false;ui_wifi_qr_clear();
+        if(ui_rect_hit(SIDE_ACTION,x,y)||(!s_qr[0]&&qr_needs_refresh()&&ui_rect_hit(QR_AREA,x,y))){
+            stop_job();s_uid[0]=s_qr[0]=0;set_qr_box(QR_BOX_NONE);ui_wifi_qr_clear();
             if(start(WR_JOB_QR,NULL,NULL))message("正在生成二维码…");
             return APP_REDRAW_PAGE;
         }
@@ -915,7 +942,7 @@ static app_redraw_t tick(app_ctx_t *ctx) {
         if(!r.authenticated&&live_auth&&r.job!=WR_JOB_REPORT){
             bool failed_init=r.job==WR_JOB_INIT&&r.error!=ESP_OK;
             weread_runtime_result_free(&r);s_auth=true;s_auth_expired=false;s_force_qr=false;s_sync_after_init=true;s_open_queued=false;
-            s_requested[0]=s_uid[0]=s_qr[0]=0;s_requested_home=s_direct_open=false;s_qr_expired=false;ui_wifi_qr_clear();
+            s_requested[0]=s_uid[0]=s_qr[0]=0;s_requested_home=s_direct_open=false;set_qr_box(QR_BOX_NONE);ui_wifi_qr_clear();
             if(failed_init)message("TF 卡不可用，请重新挂载后进入");
             else{start(WR_JOB_INIT,NULL,NULL);message("登录已更新，正在加载书架…");}
             return APP_REDRAW_PAGE;
@@ -925,12 +952,12 @@ static app_redraw_t tick(app_ctx_t *ctx) {
             bool has_local=r.books?r.count>0:s_count>0;
             if(r.auth_expired&&has_local){
                 if(r.books)adopt_books(&r);
-                s_auth=s_cover_warm=false;s_auth_expired=true;s_force_qr=false;s_qr_expired=false;
+                s_auth=s_cover_warm=false;s_auth_expired=true;s_force_qr=false;set_qr_box(QR_BOX_NONE);
                 s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();s_open_queued=false;s_open_stage=false;s_direct_open=false;
                 s_requested[0]=0;s_requested_home=false;s_cache_status_at=0;
                 weread_runtime_result_free(&r);message("登录已过期，可读已缓存书；点「更多」重新扫码");return APP_REDRAW_PAGE;
             }
-            s_auth=s_auth_expired=s_force_qr=s_qr_expired=s_cover_warm=false;s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
+            s_auth=s_auth_expired=s_force_qr=s_cover_warm=false;set_qr_box(QR_BOX_NONE);s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
             s_open_queued=false;s_open_stage=false;s_direct_open=false;s_requested[0]=0;s_requested_home=false;
             weread_runtime_result_free(&r);start(WR_JOB_QR,NULL,NULL);message("登录已失效，请重新扫码");return APP_REDRAW_PAGE;
         }
@@ -944,7 +971,7 @@ static app_redraw_t tick(app_ctx_t *ctx) {
             s_cover_warm=false;weread_runtime_result_free(&r);
             if(expired){
                 if(was_expired&&s_count>0){
-                    s_auth=false;s_auth_expired=true;s_force_qr=false;s_qr_expired=false;
+                    s_auth=false;s_auth_expired=true;s_force_qr=false;set_qr_box(QR_BOX_NONE);
                     message("登录已过期，可读已缓存书；点「更多」重新扫码");return APP_REDRAW_PAGE;
                 }
                 s_auth=s_auth_expired=false;start(WR_JOB_QR,NULL,NULL);message("登录已失效，请重新扫码");return APP_REDRAW_PAGE;
@@ -968,7 +995,7 @@ static app_redraw_t tick(app_ctx_t *ctx) {
         s_auth=r.authenticated;
         if(r.job==WR_JOB_INIT||r.job==WR_JOB_SYNC||r.job==WR_JOB_LOGOUT||(r.job==WR_JOB_POLL&&r.authenticated)||r.auth_expired||r.authenticated){
             s_auth_expired=r.auth_expired;
-            if(s_auth){s_force_qr=false;s_qr_expired=false;}
+            if(s_auth){s_force_qr=false;set_qr_box(QR_BOX_NONE);}
         }
         if(r.job==WR_JOB_INIT||r.job==WR_JOB_LOGOUT||(r.job==WR_JOB_POLL&&r.authenticated)){uint64_t owner=weread_cover_key("","");unsigned epoch=weread_runtime_cache_epoch();
             if(owner!=s_owner||epoch!=s_epoch){
@@ -982,18 +1009,35 @@ static app_redraw_t tick(app_ctx_t *ctx) {
         if(r.job==WR_JOB_QR){
             bool encoded=r.error==ESP_OK&&ui_wifi_qr_prepare_text(r.qr_url);
             ESP_LOGI("weread","QR encoding ready=%d",encoded);
-            if(encoded){strcpy(s_uid,r.uid);strcpy(s_qr,r.qr_url);s_qr_expired=false;message("请用微信扫码");s_next_poll=ctx->now_ms+2000;}
-            else{s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();s_qr_expired=true;message("二维码生成失败，请刷新重试");}
+            if(encoded){strcpy(s_uid,r.uid);strcpy(s_qr,r.qr_url);set_qr_box(QR_BOX_NONE);message("请用微信扫码");s_next_poll=ctx->now_ms+2000;}
+            else{
+                ESP_LOGW("weread","QR start failed err=%d encoded=%d",(int)r.error,(int)encoded);
+                s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();set_qr_box(QR_BOX_FAILED);message(qr_error_message(r.error,encoded));
+            }
         }
         if(r.job==WR_JOB_POLL){
             s_next_poll=ctx->now_ms+2000;
-            if(r.authenticated){s_uid[0]=s_qr[0]=0;s_force_qr=false;s_qr_expired=false;ui_wifi_qr_clear();start(WR_JOB_SYNC,NULL,NULL);message("正在同步书架…");}
-            else if(r.error!=ESP_OK)message("获取登录结果失败，正在重试");
-            else if(r.qr_state==WEREAD_QR_STATE_WAITING_SCAN)message("请用微信扫码");
-            else if(r.qr_state==WEREAD_QR_STATE_WAITING_CONFIRM)message("已扫码，请在手机上确认登录");
-            else if(r.qr_state==WEREAD_QR_STATE_NEED_OTP)message("请在手机上完成验证码确认");
-            else if(r.qr_state==WEREAD_QR_STATE_TIMEOUT||r.qr_state==WEREAD_QR_STATE_CANCELLED){s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();s_qr_expired=true;message("二维码已过期，点击刷新");}
-            else if(r.qr_state==WEREAD_QR_STATE_ERROR){s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();s_qr_expired=true;message("登录未完成，请刷新二维码重试");}
+            if(r.authenticated){s_uid[0]=s_qr[0]=0;s_force_qr=false;set_qr_box(QR_BOX_NONE);ui_wifi_qr_clear();start(WR_JOB_SYNC,NULL,NULL);message("正在同步书架…");}
+            else if(r.error!=ESP_OK){
+                bool fatal=r.qr_state==WEREAD_QR_STATE_CONFIRMED||
+                           r.error==ESP_ERR_INVALID_SIZE||r.error==ESP_ERR_INVALID_RESPONSE||
+                           r.error==ESP_ERR_INVALID_ARG||r.error==ESP_ERR_NO_MEM||
+                           ++s_poll_err_streak>=6;
+                if(fatal){
+                    s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();set_qr_box(QR_BOX_FAILED);
+                    message(r.qr_state==WEREAD_QR_STATE_CONFIRMED?"登录确认失败，请刷新二维码重试":
+                            r.error==ESP_ERR_NO_MEM?"内存不足，请刷新二维码重试":"获取登录结果失败，请刷新重试");
+                }else{
+                    s_next_poll=ctx->now_ms+(uint64_t)s_poll_err_streak*2000u;
+                    message("获取登录结果失败，正在重试");
+                }
+            }
+            else if(r.qr_state==WEREAD_QR_STATE_WAITING_SCAN){s_poll_err_streak=0;message("请用微信扫码");}
+            else if(r.qr_state==WEREAD_QR_STATE_WAITING_CONFIRM){s_poll_err_streak=0;message("已扫码，请在手机上确认登录");}
+            else if(r.qr_state==WEREAD_QR_STATE_NEED_OTP){s_poll_err_streak=0;message("请在手机上完成验证码确认");}
+            else if(r.qr_state==WEREAD_QR_STATE_TIMEOUT){s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();set_qr_box(QR_BOX_EXPIRED);message("二维码已过期，点击刷新");}
+            else if(r.qr_state==WEREAD_QR_STATE_CANCELLED){s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();set_qr_box(QR_BOX_CANCELLED);message("已取消登录，点击刷新");}
+            else if(r.qr_state==WEREAD_QR_STATE_ERROR){s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();set_qr_box(QR_BOX_FAILED);message("登录未完成，请刷新二维码重试");}
         }
         if(r.open_ready&&r.error==ESP_OK){
             s_probed_sig=0;
@@ -1075,7 +1119,7 @@ static app_redraw_t tick(app_ctx_t *ctx) {
                     if(!s_count&&!weread_shelf_cache_fresh((uint64_t)time(NULL))){
                         init_sync_tried=true;
                         if(ctx->now_ms>=s_sync_not_before){init_sync_started=start(WR_JOB_SYNC,NULL,NULL);if(init_sync_started)message("正在加载第一页…");}}}
-                else if(offline_readonly()){s_force_qr=false;s_qr_expired=false;message("登录已过期，可读已缓存书；点「更多」重新扫码");}
+                else if(offline_readonly()){s_force_qr=false;set_qr_box(QR_BOX_NONE);message("登录已过期，可读已缓存书；点「更多」重新扫码");}
                 else{s_direct_open=false;s_requested[0]=0;s_requested_home=false;if(initial||!s_uid[0]){start(WR_JOB_QR,NULL,NULL);message("正在生成二维码…");}}
             }
             else{s_direct_open=false;s_requested[0]=0;s_requested_home=false;message("TF 卡不可用，请重新挂载后进入");}
@@ -1094,7 +1138,7 @@ static app_redraw_t tick(app_ctx_t *ctx) {
             }
         }
         if(r.job==WR_JOB_LOGOUT){s_requested[0]=0;s_requested_home=s_open_home=s_direct_open=false;
-            s_auth_expired=s_force_qr=s_qr_expired=s_cache_mgmt=s_cache_mgmt_busy=false;probe_reset();
+            s_auth_expired=s_force_qr=s_cache_mgmt=s_cache_mgmt_busy=false;set_qr_box(QR_BOX_NONE);probe_reset();
             if(r.error==ESP_OK){s_query[0]=s_search_draft[0]=0;s_page=0;s_order=1;s_filter=0;start(WR_JOB_QR,NULL,NULL);message("正在生成二维码…");}
         }
         if(r.job==WR_JOB_INIT&&s_reader_failed){message("打开失败，请检查存储卡后重试");s_reader_failed=false;}
@@ -1219,7 +1263,7 @@ static app_redraw_t key(app_ctx_t *ctx,int key) {
     }
     if(s_clear||s_logout||s_sort_menu||s_more_menu||s_filter_menu){s_clear=s_logout=s_sort_menu=s_more_menu=s_filter_menu=false;return APP_REDRAW_PAGE;}
     if(show_qr_view()&&offline_readonly()){
-        stop_job();s_force_qr=false;s_qr_expired=false;s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
+        stop_job();s_force_qr=false;set_qr_box(QR_BOX_NONE);s_uid[0]=s_qr[0]=0;ui_wifi_qr_clear();
         message("登录已过期，可读已缓存书；点「更多」重新扫码");
         return APP_REDRAW_PAGE;
     }

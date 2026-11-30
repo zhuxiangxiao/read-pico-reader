@@ -40,7 +40,7 @@ typedef struct {
     uint64_t deadline,hard_deadline;
     unsigned idle_ms;
     unsigned connections,header_restarts;
-    bool connected;
+    bool connected,reused;
     esp_err_t error;
     weread_cancel_fn cancel;
     void *cancel_ctx;
@@ -88,6 +88,12 @@ static esp_err_t http_poll_resolve(http_poll_t *p) {
     return weread_test_http_dns(p->host,p->peer,sizeof(p->peer),p->cancel,p->cancel_ctx,p->deadline);
 #endif
 }
+static const char *http_dns_route(const char *host) {
+    if (!host) return "other";
+    if (!strcasecmp(host, "i.weread.qq.com") || !strcasecmp(host, "res.weread.qq.com")) return "weread";
+    if (strstr(host, "weixin.qq.com")) return "wx";
+    return "other";
+}
 static esp_err_t http_poll_prepare(const char *url,bool enabled,weread_cancel_fn cancel,void *ctx,http_poll_t **out) {
     *out=NULL;if(!enabled||strncasecmp(url,"https://",8))return ESP_OK;
     size_t length=strlen(url);if(length>2048)return ESP_ERR_INVALID_SIZE;
@@ -131,7 +137,7 @@ static esp_err_t http_poll_prepare(const char *url,bool enabled,weread_cancel_fn
 #else
     if(err==ESP_OK)err=http_poll_resolve(p);
 #endif
-    if(err!=ESP_OK){free(p);return err;}
+    if(err!=ESP_OK){ESP_LOGW("weread","http prepare/dns failed route=%s err=%d",http_dns_route(p->host),(int)err);free(p);return err;}
     http_poll_progress(p);*out=p;return ESP_OK;
 }
 static esp_err_t http_poll_event(esp_http_client_event_t *event) {
@@ -151,13 +157,13 @@ static void http_poll_config(http_poll_t *p,esp_http_client_config_t *cfg) {
     if(!s_http_log_quiet){esp_log_level_set("HTTP_CLIENT",ESP_LOG_ERROR);s_http_log_quiet=true;}
 #endif
     cfg->url=NULL;cfg->host=p->peer;cfg->port=p->port;cfg->path=p->path;cfg->query=p->query;
-    cfg->common_name=p->host;cfg->transport_type=HTTP_TRANSPORT_OVER_SSL;cfg->is_async=true;cfg->timeout_ms=50;
+    cfg->common_name=http_stable_common_name(p->host);cfg->transport_type=HTTP_TRANSPORT_OVER_SSL;cfg->is_async=true;cfg->timeout_ms=50;
     p->event_handler=cfg->event_handler;p->event_ctx=cfg->user_data;
     cfg->event_handler=http_poll_event;cfg->user_data=p;
 }
 static void http_poll_reset(http_poll_t *p) {
     if(!p)return;
-    p->connected=false;p->connections=0;p->header_restarts=0;p->error=ESP_OK;
+    p->connected=false;p->reused=false;p->connections=0;p->header_restarts=0;p->error=ESP_OK;
     http_poll_progress(p);
 }
 static const char *http_poll_host(http_poll_t *p) { return p?p->authority:NULL; }
@@ -195,14 +201,21 @@ static inline void http_poll_wait_rx(esp_http_client_handle_t client, http_poll_
 }
 static esp_err_t http_poll_open(esp_http_client_handle_t client,int length,http_poll_t *p) {
     if(!p)return esp_http_client_open(client,length);
-#if defined(ESP_PLATFORM)
+#if defined(ESP_PLATFORM) || defined(WEREAD_TEST_CONNECT_STALL)
+#ifndef WEREAD_CONNECT_STALL_MS
+#define WEREAD_CONNECT_STALL_MS 3500u
+#endif
     uint64_t connect_started=client_now_ms();
+    uint64_t connect_deadline=p->deadline;
     unsigned connect_retries=0;
 #endif
     unsigned spin = 0;
     bool allow_write = true;
     for(;;){
         esp_err_t err=http_poll_guard(p);if(err!=ESP_OK)return err;
+#if defined(ESP_PLATFORM)
+        if(p->reused&&esp_http_client_get_state(client)<HTTP_STATE_CONNECTED)return ESP_FAIL;
+#endif
         weread_client_yield_for_display(p->cancel,p->cancel_ctx);
         unsigned connections=p->connections;
         errno=0;err=esp_http_client_open(client,length);
@@ -210,23 +223,26 @@ static esp_err_t http_poll_open(esp_http_client_handle_t client,int length,http_
         if(err!=ESP_ERR_HTTP_EAGAIN&&!(err==ESP_ERR_HTTP_WRITE_DATA&&(!errno||errno==EAGAIN||errno==EWOULDBLOCK)))
             return http_poll_guard(p)==ESP_OK?err:p->error;
         if(p->connected||p->connections!=connections){
+            // 复用连接若需重启握手或重发头，立即销毁重建，避免在已释放上下文上原地重连。
+            // Never reconnect a pooled handle in-place if headers/connection must restart; destroy and allocate a fresh client.
+            if(p->reused)return ESP_FAIL;
             // open重入会重建请求头；先关闭未完成的头，正文尚未发送，不能在原连接重复头。
             // open rebuilds request headers on reentry; restart an incomplete header on a fresh connection before any body is sent.
             if(p->header_restarts++>=3)return ESP_FAIL;
             esp_http_client_close(client);p->connected=false;
             allow_write = true; spin = 0;
-#if defined(ESP_PLATFORM)
+#if defined(ESP_PLATFORM) || defined(WEREAD_TEST_CONNECT_STALL)
             connect_started=client_now_ms();
 #endif
         }
-#if defined(ESP_PLATFORM)
-        else if(!p->connected&&!p->hard_deadline&&p->idle_ms==15000&&connect_retries<2&&
-                client_now_ms()-connect_started>=3500){
-            ESP_LOGW("weread","http connect stalled 3.5s (#%u), retrying peer=%s",connect_retries+1,p->peer);
+#if defined(ESP_PLATFORM) || defined(WEREAD_TEST_CONNECT_STALL)
+        else if(!p->connected&&!p->reused&&p->idle_ms>=15000&&connect_retries<2&&
+                client_now_ms()-connect_started>=WEREAD_CONNECT_STALL_MS&&
+                client_now_ms()+1000u<connect_deadline){
+            ESP_LOGW("weread","http connect stalled %ums (#%u), retrying peer=%s",(unsigned)WEREAD_CONNECT_STALL_MS,connect_retries+1,p->peer);
             esp_http_client_close(client);p->connected=false;
             allow_write = true; spin = 0;
             connect_started=client_now_ms();++connect_retries;
-            p->deadline=connect_started+(connect_retries==1?11500:8000);
         }
 #endif
         http_poll_wait(client, p, true, allow_write, &spin);

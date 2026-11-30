@@ -25,6 +25,8 @@ static bool clean_guards_shelf;
 static unsigned cache_heal_toc_limit;
 static uint32_t cache_heal_bump_uid1,cache_heal_bump_ver1,cache_heal_bump_uid2,cache_heal_bump_ver2;
 static uint32_t cache_heal_toc_bump_after,cache_heal_toc_bump_ver;
+static char qr_mock_code[256];
+static char qr_seen_login_code[256];
 static esp_err_t counted_download(const char *url,const char *headers,FILE *out,size_t limit,weread_cancel_fn cancel,void *cc,weread_download_info_t *info,void *ctx){
     const char *p=strstr(url,"chapters=");assert(p);p+=9;if(!strncmp(p,"0,",2))p+=2;
     unsigned uid=(unsigned)strtoul(p,NULL,10);
@@ -111,6 +113,20 @@ static esp_err_t counted_request(const char *url,const char *method,const char *
             if(pr)cloud_percent=(uint32_t)pr->valuedouble;
         }
         cJSON_Delete(json);
+    }
+    if(qr_mock_code[0]&&strstr(url,"/connect/l/qrconnect")){
+        char text[512];
+        snprintf(text,sizeof(text),"{\"wx_errcode\":405,\"wx_code\":\"%s\"}",qr_mock_code);
+        *out=strdup(text);assert(*out);*len=strlen(text);*status=200;return ESP_OK;
+    }
+    if(qr_mock_code[0]&&strstr(url,"/login")){
+        cJSON *json=cJSON_Parse(body);assert(json);
+        cJSON *c=cJSON_GetObjectItemCaseSensitive(json,"code");
+        assert(c&&cJSON_IsString(c));
+        snprintf(qr_seen_login_code,sizeof(qr_seen_login_code),"%s",c->valuestring);
+        cJSON_Delete(json);
+        const char *text="{\"vid\":\"456\",\"accessToken\":\"qr-tok\",\"refreshToken\":\"qr-ref\"}";
+        *out=strdup(text);assert(*out);*len=strlen(text);*status=200;return ESP_OK;
     }
     return request(url,method,headers,body,out,len,status,ctx);
 }
@@ -250,6 +266,31 @@ int main(int argc,char **argv){
     size_t chapter=0;uint32_t actual_version=0;assert(book_weread_commit_loaded(&chapter,&actual_version)==ESP_OK&&chapter==0&&actual_version==100);
     uint32_t raw=0;assert(book_weread_map(0,true,4,&raw)==ESP_OK);
     if(!strncmp(mode,"throttle-",9)||!strcmp(mode,"exit-note-online")||!strcmp(mode,"cloud-turn-rebase")){test_throttle(mode,&text);return 0;}
+    if(!strcmp(mode,"qr-code-lengths")){
+        weread_reader_end(1500);book_weread_close();
+        static const size_t lengths[]={63u,64u,127u,128u};
+        for(size_t li=0;li<sizeof(lengths)/sizeof(lengths[0]);++li){
+            size_t len=lengths[li];
+            memset(qr_mock_code,'a'+(int)li,len);qr_mock_code[len]='\0';
+            qr_seen_login_code[0]='\0';
+            assert(weread_auth_clear_session()==ESP_OK);
+            assert(weread_runtime_start(WR_JOB_POLL,NULL,"uid_len_test"));
+            while(weread_runtime_busy())usleep(1000);
+            weread_result_t qr_res={0};
+            assert(weread_runtime_poll(&qr_res)&&qr_res.job==WR_JOB_POLL);
+            if(len<WEREAD_CODE_MAX_LEN){
+                assert(qr_res.error==ESP_OK&&qr_res.qr_state==WEREAD_QR_STATE_CONFIRMED&&qr_res.authenticated);
+                assert(strcmp(qr_seen_login_code,qr_mock_code)==0);
+            }else{
+                assert(qr_res.error==ESP_ERR_INVALID_SIZE&&qr_res.qr_state==WEREAD_QR_STATE_ERROR&&!qr_res.authenticated);
+                assert(qr_seen_login_code[0]=='\0');
+            }
+            weread_runtime_result_free(&qr_res);
+        }
+        qr_mock_code[0]='\0';weread_runtime_stop();html_text_free(&text);
+        puts("PASS actual runtime qr-code-lengths (63,64,127 succeed; 128 rejected)");
+        return 0;
+    }
     if(!strcmp(mode,"cloud-sync-priority-wake")){
         weread_reader_end(1500);book_weread_close();
         // 1. Cached chapter open ("open local-fast") runs WR_JOB_CLOUD_SYNC before WR_JOB_PREFETCH("1") and scan.

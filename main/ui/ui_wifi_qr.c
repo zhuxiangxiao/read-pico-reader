@@ -18,11 +18,17 @@
 #define QR_SIDE_MAX 177
 static uint8_t* s_modules;
 static int s_side;
+static esp_err_t s_last_error = ESP_OK;
+
+esp_err_t ui_wifi_qr_last_error(void) {
+    return s_last_error;
+}
 
 static bool modules_ensure(void) {
     if (!s_modules)
         s_modules = heap_caps_calloc((QR_SIDE_MAX * QR_SIDE_MAX + 7) / 8, 1,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_modules) s_last_error = ESP_ERR_NO_MEM;
     return s_modules != NULL;
 }
 
@@ -33,7 +39,11 @@ void ui_wifi_qr_clear(void) {
 
 static void cache_qr(esp_qrcode_handle_t qr) {
     int side = esp_qrcode_get_size(qr);
-    if (side > QR_SIDE_MAX || !modules_ensure()) return;
+    if (side > QR_SIDE_MAX) {
+        s_last_error = ESP_ERR_INVALID_SIZE;
+        return;
+    }
+    if (!modules_ensure()) return;
     s_side = side;
     for (int y = 0; y < side; ++y)
         for (int x = 0; x < side; ++x) {
@@ -58,15 +68,25 @@ static bool prepare_payload(const char* payload) {
     // The component logs payloads by default; retain errors without printing the connection password.
     esp_log_level_t previous = esp_log_level_get("QRCODE");
     esp_log_level_set("QRCODE", ESP_LOG_WARN);
+    s_last_error = ESP_OK;
     esp_err_t err = esp_qrcode_generate(&cfg, payload);
     esp_log_level_set("QRCODE", previous);
-    if (err != ESP_OK) ui_wifi_qr_clear();
-    return err == ESP_OK && s_side != 0;
+    if (err != ESP_OK || s_side == 0) {
+        if (err != ESP_OK) s_last_error = err;
+        else if (s_last_error == ESP_OK) s_last_error = ESP_FAIL;
+        ESP_LOGW("ui_wifi_qr", "QR prepare failed err=%d", (int)s_last_error);
+        ui_wifi_qr_clear();
+        return false;
+    }
+    return true;
 }
 
 bool ui_wifi_qr_prepare(const char* ssid, const char* password) {
     ui_wifi_qr_clear();
-    if (!ssid || !password || !*ssid || strlen(ssid) > 32 || strlen(password) > 64) return false;
+    if (!ssid || !password || !*ssid || strlen(ssid) > 32 || strlen(password) > 64) {
+        s_last_error = ESP_ERR_INVALID_ARG;
+        return false;
+    }
     char payload[224];
     strcpy(payload, "WIFI:T:WPA;S:");
     char* end = escape_field(payload + strlen(payload), ssid);
@@ -81,38 +101,38 @@ bool ui_wifi_qr_prepare(const char* ssid, const char* password) {
 
 bool ui_wifi_qr_prepare_url(const char* url) {
     ui_wifi_qr_clear();
-    if (!url) return false;
+    if (!url) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     size_t length = strnlen(url, 320);
-    if (!length || length >= 320) return false;
+    if (!length || length >= 320) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     for (size_t i = 0; i < length; ++i)
-        if ((unsigned char)url[i] < 0x21 || (unsigned char)url[i] > 0x7e) return false;
+        if ((unsigned char)url[i] < 0x21 || (unsigned char)url[i] > 0x7e) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
 
     // 传书二维码只接受本机 IPv4 地址，拒绝外部站点。
     // Transfer QR codes accept only local IPv4 hosts, never external sites.
-    if (strncmp(url, "http://", 7)) return false;
+    if (strncmp(url, "http://", 7)) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     const char* p = url + 7;
     for (int i = 0; i < 4; ++i) {
         unsigned value = 0, digits = 0;
         while (*p >= '0' && *p <= '9') {
-            if (++digits > 3) return false;
+            if (++digits > 3) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
             value = value * 10 + (unsigned)(*p++ - '0');
         }
-        if (!digits || value > 255) return false;
-        if (i < 3 && *p++ != '.') return false;
+        if (!digits || value > 255) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
+        if (i < 3 && *p++ != '.') { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     }
     if (*p == '/') ++p;
-    if (*p) return false;
+    if (*p) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     return prepare_payload(url);
 }
 
 bool ui_wifi_qr_prepare_text(const char* text) {
     ui_wifi_qr_clear();
-    if (!text) return false;
+    if (!text) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     size_t length = strnlen(text, 1000);
-    if (!length || length >= 1000) return false;
+    if (!length || length >= 1000) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     for (size_t i = 0; i < length; ++i) {
         unsigned char c = (unsigned char)text[i];
-        if (c < 0x20 || c > 0x7e) return false;
+        if (c < 0x20 || c > 0x7e) { s_last_error = ESP_ERR_INVALID_ARG; return false; }
     }
     return prepare_payload(text);
 }

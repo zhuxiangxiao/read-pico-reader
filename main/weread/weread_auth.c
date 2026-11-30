@@ -17,6 +17,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -316,12 +318,22 @@ const char *weread_auth_get_device_name(void) {
     return s_device_name;
 }
 
+static bool json_int_checked(const cJSON *item, int *out) {
+    if (!cJSON_IsNumber(item)) return false;
+    double v = item->valuedouble;
+    if (!isfinite(v) || v < (double)INT_MIN || v > (double)INT_MAX) return false;
+    *out = (int)v;
+    return true;
+}
+
 static int json_error_code(const cJSON *root) {
     if (!root) return 0;
     const cJSON *code = cJSON_GetObjectItemCaseSensitive(root, "errcode");
     if (!code) code = cJSON_GetObjectItemCaseSensitive(root, "errCode");
     if (!code) code = cJSON_GetObjectItemCaseSensitive(root, "ret");
-    return cJSON_IsNumber(code) ? (int)code->valuedouble : 0;
+    int parsed = 0;
+    if (!cJSON_IsNumber(code)) return 0;
+    return json_int_checked(code, &parsed) ? parsed : -1;
 }
 
 static bool is_revocation_errcode(int code) {
@@ -368,14 +380,37 @@ esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr
     int status = 0;
     esp_err_t err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
     if (err != ESP_OK || !resp || status != 200) {
+        ESP_LOGW("weread", "qr wxticket failed err=%d status=%d", (int)err, status);
         free(resp);
+        if (err == ESP_OK && status == 429) return ESP_ERR_TIMEOUT;
         return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
     cJSON *ticket = wr_parse_json(resp, resp_len + 1);
     free(resp);
     resp = NULL;
-    if (!ticket) return ESP_FAIL;
+    if (!ticket) {
+        esp_err_t je = wr_memory_failed() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGW("weread", "qr wxticket json parse failed bytes=%u err=%d", (unsigned)resp_len, (int)je);
+        return je;
+    }
+
+    const cJSON *tec_item = cJSON_GetObjectItemCaseSensitive(ticket, "errcode");
+    if (!tec_item) tec_item = cJSON_GetObjectItemCaseSensitive(ticket, "errCode");
+    if (!tec_item) tec_item = cJSON_GetObjectItemCaseSensitive(ticket, "ret");
+    int tec = 0;
+    if (cJSON_IsNumber(tec_item)) {
+        if (!json_int_checked(tec_item, &tec)) {
+            ESP_LOGW("weread", "qr wxticket errcode out of range");
+            cJSON_Delete(ticket);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        if (tec != 0) {
+            ESP_LOGW("weread", "qr wxticket rejected errcode=%d", tec);
+            cJSON_Delete(ticket);
+            return is_rate_limit_err(status, tec) ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_RESPONSE;
+        }
+    }
 
     const char *sig = wr_string(ticket, "signature");
     const cJSON *ts_item = cJSON_GetObjectItemCaseSensitive(ticket, "timeStamp");
@@ -386,6 +421,8 @@ esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr
         snprintf(ts_str, sizeof(ts_str), "%.0f", ts_item->valuedouble);
     }
     if (!sig || !*sig || !ts_str[0]) {
+        ESP_LOGW("weread", "qr wxticket missing fields sig=%d ts=%d",
+                 (int)(sig && *sig), (int)(ts_str[0] != '\0'));
         cJSON_Delete(ticket);
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -407,18 +444,27 @@ esp_err_t weread_auth_start_qr_login(char *out_uid, size_t uid_cap, char *out_qr
     status = 0;
     err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
     if (err != ESP_OK || !resp || status != 200) {
+        ESP_LOGW("weread", "qr qrconnect failed err=%d status=%d", (int)err, status);
         free(resp);
+        if (err == ESP_OK && status == 429) return ESP_ERR_TIMEOUT;
         return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
     cJSON *qr = wr_parse_json(resp, resp_len + 1);
     free(resp);
-    if (!qr) return ESP_FAIL;
+    if (!qr) {
+        esp_err_t je = wr_memory_failed() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGW("weread", "qr qrconnect json parse failed bytes=%u err=%d", (unsigned)resp_len, (int)je);
+        return je;
+    }
 
     const cJSON *ec = cJSON_GetObjectItemCaseSensitive(qr, "errcode");
     const char *uuid = wr_string(qr, "uuid");
-    if ((ec && (!cJSON_IsNumber(ec) || (int)ec->valuedouble != 0)) ||
+    int ec_val = 0;
+    if ((ec && (!json_int_checked(ec, &ec_val) || ec_val != 0)) ||
         !uuid || !credential(uuid, WEREAD_UID_MAX_LEN, true)) {
+        ESP_LOGW("weread", "qr qrconnect rejected errcode=%d has_uuid=%d",
+                 (ec && json_int_checked(ec, &ec_val)) ? ec_val : -999999, (int)(uuid && *uuid));
         cJSON_Delete(qr);
         return ESP_ERR_INVALID_RESPONSE;
     }
@@ -472,37 +518,44 @@ esp_err_t weread_auth_poll_qr_login(const char *uid, weread_qr_state_t *out_stat
     int status = 0;
     esp_err_t err = weread_client_request(url, "GET", NULL, NULL, &resp, &resp_len, &status);
     if (err != ESP_OK) {
+        ESP_LOGW("weread", "qr poll request failed err=%d", (int)err);
         *out_state = WEREAD_QR_STATE_ERROR;
         free(resp);
         return err;
     }
     if (!resp || status != 200) {
+        ESP_LOGW("weread", "qr poll bad response status=%d bytes=%u", status, (unsigned)resp_len);
         *out_state = WEREAD_QR_STATE_ERROR;
         free(resp);
-        return ESP_FAIL;
+        return status == 429 ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
 
     cJSON *root = wr_parse_json(resp, resp_len + 1);
     free(resp);
     if (!root) {
+        esp_err_t je = wr_memory_failed() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGW("weread", "qr poll json parse failed bytes=%u err=%d", (unsigned)resp_len, (int)je);
         *out_state = WEREAD_QR_STATE_ERROR;
-        return ESP_FAIL;
+        return je;
     }
 
     const cJSON *wx_err = cJSON_GetObjectItemCaseSensitive(root, "wx_errcode");
-    if (!cJSON_IsNumber(wx_err)) {
+    int code = 0;
+    if (!json_int_checked(wx_err, &code)) {
+        ESP_LOGW("weread", "qr poll missing or invalid wx_errcode");
         *out_state = WEREAD_QR_STATE_ERROR;
         cJSON_Delete(root);
         return ESP_ERR_INVALID_RESPONSE;
     }
-
-    int code = (int)wx_err->valuedouble;
     if (code == 405) {
         const char *wx_code = wr_string(root, "wx_code");
         if (!wx_code || !*wx_code || (out_code && code_cap && strlen(wx_code) >= code_cap)) {
+            esp_err_t ce = wx_code && *wx_code ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
+            ESP_LOGW("weread", "qr poll invalid wx_code err=%d len=%u cap=%u",
+                     (int)ce, (unsigned)(wx_code ? strlen(wx_code) : 0u), (unsigned)code_cap);
             *out_state = WEREAD_QR_STATE_ERROR;
             cJSON_Delete(root);
-            return wx_code && *wx_code ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_RESPONSE;
+            return ce;
         }
         *out_state = WEREAD_QR_STATE_CONFIRMED;
         if (out_code && code_cap > 0) {
@@ -517,8 +570,11 @@ esp_err_t weread_auth_poll_qr_login(const char *uid, weread_qr_state_t *out_stat
         *out_state = s_qr_scanned ? WEREAD_QR_STATE_WAITING_CONFIRM : WEREAD_QR_STATE_WAITING_SCAN;
     } else if (code == 402) {
         *out_state = WEREAD_QR_STATE_TIMEOUT;
-    } else {
+    } else if (code == 403) {
         *out_state = WEREAD_QR_STATE_CANCELLED;
+    } else {
+        ESP_LOGW("weread", "qr poll unexpected wx_errcode=%d", code);
+        *out_state = WEREAD_QR_STATE_ERROR;
     }
 
     cJSON_Delete(root);
@@ -587,16 +643,23 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
     free(body_str);
 
     if (err != ESP_OK || !resp || status != 200) {
+        ESP_LOGW("weread", "qr exchange /login failed err=%d status=%d", (int)err, status);
         free(resp);
+        if (err == ESP_OK && status == 429) return ESP_ERR_TIMEOUT;
         return err != ESP_OK && err != ESP_FAIL ? err : ESP_FAIL;
     }
 
     cJSON *root = wr_parse_json(resp, resp_len + 1);
     free(resp);
-    if (!root) return ESP_FAIL;
+    if (!root) {
+        esp_err_t je = wr_memory_failed() ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGW("weread", "qr exchange json parse failed bytes=%u err=%d", (unsigned)resp_len, (int)je);
+        return je;
+    }
 
     if (json_error_code(root) != 0) {
         int ec = json_error_code(root);
+        ESP_LOGW("weread", "qr exchange rejected errcode=%d status=%d", ec, status);
         cJSON_Delete(root);
         return is_rate_limit_err(status, ec) ? ESP_ERR_TIMEOUT : ESP_FAIL;
     }
@@ -626,6 +689,7 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
         !credential(token_item->valuestring, sizeof(candidate.access_token), true) ||
         !refresh_item || !cJSON_IsString(refresh_item) ||
         !credential(refresh_item->valuestring, sizeof(candidate.refresh_token), true)) {
+        ESP_LOGW("weread", "qr exchange missing or invalid credentials");
         weread_secure_zero(&candidate, sizeof(candidate));
         cJSON_Delete(root);
         return ESP_FAIL;
@@ -648,6 +712,7 @@ esp_err_t weread_auth_exchange_code(const char *code, weread_auth_session_t *out
 
     esp_err_t saved = weread_auth_save_session(&candidate);
     if (saved != ESP_OK) {
+        ESP_LOGW("weread", "qr exchange save_session failed err=%d", (int)saved);
         weread_secure_zero(&candidate, sizeof(candidate));
         cJSON_Delete(root);
         return saved;

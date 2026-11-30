@@ -46,9 +46,12 @@ int main(void) {
     for(size_t i=0;i<sizeof(image);i++)assert(image[i]==255);
     char cloud[901];memset(cloud,'x',900);cloud[900]=0;
     assert(ui_wifi_qr_prepare_text(cloud));
+    assert(ui_wifi_qr_last_error()==ESP_OK);
     ui_wifi_qr_draw(image,(EpdRect){0,0,SIDE,SIDE});save("build/wifi-qr-cloud.pgm");
     assert(!ui_wifi_qr_prepare_text("invalid\ntext"));
+    assert(ui_wifi_qr_last_error()==ESP_ERR_INVALID_ARG);
     assert(!ui_wifi_qr_prepare_text(NULL));
+    assert(ui_wifi_qr_last_error()==ESP_ERR_INVALID_ARG);
     ui_wifi_qr_draw(image,(EpdRect){0,0,SIDE,SIDE});
     for(size_t i=0;i<sizeof(image);i++)assert(image[i]==255);
     puts("PASS: QR raster including long cloud payload and invalid-cache reset");

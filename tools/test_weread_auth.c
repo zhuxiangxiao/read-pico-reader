@@ -271,7 +271,40 @@ static void test_qr_code_url_generation(void) {
     mock_http_add_rule("/wxticket", "GET", 200, "{\"signature\": \"s\", \"timeStamp\": 1700000000}", ESP_OK);
     mock_http_add_rule("/connect/sdk/qrconnect", "GET", 200, "{\"errcode\": 0, \"uuid\": \"\"}", ESP_OK);
     err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
-    assert(err != ESP_OK);
+    assert(err == ESP_ERR_INVALID_RESPONSE);
+
+    // Error: /wxticket business errcode rejection and rate-limit
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 200, "{\"errcode\": -1001, \"errmsg\": \"denied\"}", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_INVALID_RESPONSE);
+
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 200, "{\"errcode\": -2014, \"errmsg\": \"busy\"}", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_TIMEOUT);
+
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 429, "{\"errcode\": -1}", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_TIMEOUT);
+
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 200, "{\"errcode\": 1e30}", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_INVALID_RESPONSE);
+
+    // Error: invalid JSON on /wxticket and /connect/sdk/qrconnect returns ESP_ERR_INVALID_RESPONSE
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 200, "{bad json", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_INVALID_RESPONSE);
+
+    mock_http_reset();
+    mock_http_add_rule("/wxticket", "GET", 200, "{\"signature\": \"s\", \"timeStamp\": 1700000000}", ESP_OK);
+    mock_http_add_rule("/connect/sdk/qrconnect", "GET", 200, "{bad json", ESP_OK);
+    err = weread_auth_start_qr_login(uid, sizeof(uid), qr_url, sizeof(qr_url));
+    assert(err == ESP_ERR_INVALID_RESPONSE);
 
     printf("  -> QR code URL generation tests passed.\n");
 }
@@ -296,6 +329,7 @@ static void test_qr_polling_state_machine(void) {
         {"uid_s1", "{\"wx_errcode\":405,\"wx_code\":\"AUTH_CODE_ALPHA_1\"}", WEREAD_QR_STATE_CONFIRMED, "AUTH_CODE_ALPHA_1", "last=404"},
         {"uid_s2", "{\"wx_errcode\":402}", WEREAD_QR_STATE_TIMEOUT, "", "uuid=uid_s2"},
         {"uid_s3", "{\"wx_errcode\":403}", WEREAD_QR_STATE_CANCELLED, "", "uuid=uid_s3"},
+        {"uid_s4", "{\"wx_errcode\":500}", WEREAD_QR_STATE_ERROR, "", "uuid=uid_s4"},
     };
 
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {

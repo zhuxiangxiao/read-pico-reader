@@ -7,6 +7,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "esp_err.h"
 #include "epdiy.h"
 
 /// UI线程预编码标准WiFi载荷；失败清空旧码。/ Pre-encode standard WiFi payload on UI thread; failure clears old code.
@@ -15,6 +16,8 @@ bool ui_wifi_qr_prepare(const char* ssid, const char* password);
 bool ui_wifi_qr_prepare_url(const char* url);
 /// 预编码任意 ASCII 文本（绑定信封）；失败清空旧码。/ Pre-encode arbitrary ASCII text (bind envelope); failure clears old code.
 bool ui_wifi_qr_prepare_text(const char* text);
+/// 返回最近一次预编码失败错误码。/ Return the error code from the last QR preparation attempt.
+esp_err_t ui_wifi_qr_last_error(void);
 /// 丢弃缓存，供网络停止或切换时调用。/ Discard cached code when networking stops or changes.
 void ui_wifi_qr_clear(void);
 /// 纯绘制，整数缩放且保留四模块静区。/ Paint only, with integer scaling and a four-module quiet zone.

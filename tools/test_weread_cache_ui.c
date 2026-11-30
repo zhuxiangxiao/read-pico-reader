@@ -13,6 +13,7 @@
 #include "weread_chapter.h"
 #define WR_GUARD
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
 typedef struct {int x,y,width,height;} EpdRect;
 typedef struct {char *text;size_t capacity,cursor;} ui_text_edit_t;
 typedef enum {APP_REDRAW_NONE,APP_REDRAW_AREA,APP_REDRAW_PAGE} app_redraw_t;
@@ -286,10 +287,10 @@ int main(void){
     e=(ui_gesture_event_t){.type=UI_GESTURE_TAP,.x0=(uint16_t)(br1.x+20),.y0=(uint16_t)(br1.y+20)};
     assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&s_force_qr&&starts[nstarts-1].job==WR_JOB_QR);
     complete((weread_result_t){.job=WR_JOB_QR,.error=ESP_FAIL});tick(&ctx);
-    assert(s_qr_expired&&!s_qr[0]&&!s_uid[0]);
-    render(&ctx,NULL);assert(strstr(drawn_text,"二维码已过期，点击刷新")&&!drawn_qr);
+    assert(s_qr_box==QR_BOX_FAILED&&!s_qr_expired&&!s_qr[0]&&!s_uid[0]);
+    render(&ctx,NULL);assert(strstr(drawn_text,"二维码获取失败，点击刷新")&&!drawn_qr);
     e=(ui_gesture_event_t){.type=UI_GESTURE_TAP,.x0=300,.y0=400};
-    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR&&!s_qr_expired);
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR&&!qr_needs_refresh());
     e=(ui_gesture_event_t){.type=UI_GESTURE_TAP,.x0=60,.y0=100};
     assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&!s_force_qr&&offline_readonly());
     puts("WR-UX-01c offline readonly & QR expiry refresh verified");
@@ -503,14 +504,43 @@ int main(void){
     complete((weread_result_t){.job=WR_JOB_QR,.authenticated=false,.uid="qr-can",.qr_url="https://weread.qq.com/can"});tick(&ctx);
     ctx.now_ms+=2000;tick(&ctx);assert(starts[nstarts-1].job==WR_JOB_POLL);
     complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_CANCELLED});tick(&ctx);
-    assert(!s_qr[0]&&!s_uid[0]&&s_qr_expired&&mock_qr_clears>0);
-    render(&ctx,NULL);assert(strstr(drawn_text,"二维码已过期，点击刷新")&&!drawn_qr);
+    assert(!s_qr[0]&&!s_uid[0]&&s_qr_box==QR_BOX_CANCELLED&&!s_qr_expired&&mock_qr_clears>0);
+    render(&ctx,NULL);assert(strstr(drawn_text,"已取消登录，点击刷新")&&!drawn_qr);
     e=(ui_gesture_event_t){.type=UI_GESTURE_TAP,.x0=300,.y0=400};
-    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR&&!s_qr_expired);
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR&&!qr_needs_refresh());
     complete((weread_result_t){.job=WR_JOB_QR,.authenticated=false,.uid="qr-err",.qr_url="https://weread.qq.com/err"});tick(&ctx);
     ctx.now_ms+=2000;tick(&ctx);assert(starts[nstarts-1].job==WR_JOB_POLL);
     complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_ERROR});tick(&ctx);
-    assert(!s_qr[0]&&!s_uid[0]&&s_qr_expired&&strstr(s_message,"登录未完成"));
+    assert(!s_qr[0]&&!s_uid[0]&&s_qr_box==QR_BOX_FAILED&&!s_qr_expired&&strstr(s_message,"登录未完成"));
+
+    /* QR failure error mapping + WR_JOB_POLL fatal & bounded transient retry tests */
+    e=(ui_gesture_event_t){.type=UI_GESTURE_TAP,.x0=300,.y0=400};
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR);
+    complete((weread_result_t){.job=WR_JOB_QR,.error=ESP_ERR_TIMEOUT});tick(&ctx);
+    assert(s_qr_box==QR_BOX_FAILED&&strstr(s_message,"连接超时"));
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR);
+    complete((weread_result_t){.job=WR_JOB_QR,.error=ESP_ERR_NO_MEM});tick(&ctx);
+    assert(s_qr_box==QR_BOX_FAILED&&strstr(s_message,"内存不足"));
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR);
+    complete((weread_result_t){.job=WR_JOB_QR,.authenticated=false,.uid="qr-fatal",.qr_url="https://weread.qq.com/fatal"});tick(&ctx);
+    ctx.now_ms+=2000;tick(&ctx);assert(starts[nstarts-1].job==WR_JOB_POLL);
+    complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_CONFIRMED,.error=ESP_FAIL});tick(&ctx);
+    assert(!s_uid[0]&&!s_qr[0]&&s_qr_box==QR_BOX_FAILED&&strstr(s_message,"登录确认失败"));
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR);
+    complete((weread_result_t){.job=WR_JOB_QR,.authenticated=false,.uid="qr-streak",.qr_url="https://weread.qq.com/streak"});tick(&ctx);
+    ctx.now_ms+=2000;tick(&ctx);assert(starts[nstarts-1].job==WR_JOB_POLL);
+    for(int attempt=1;attempt<=5;++attempt){
+        complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_ERROR,.error=ESP_ERR_TIMEOUT});tick(&ctx);
+        assert(s_uid[0]&&s_poll_err_streak==attempt&&strstr(s_message,"正在重试"));
+        calls=nstarts;ctx.now_ms+=(uint64_t)attempt*2000u-1u;tick(&ctx);assert(nstarts==calls);
+        ctx.now_ms+=1u;tick(&ctx);assert(nstarts==calls+1&&starts[nstarts-1].job==WR_JOB_POLL);
+    }
+    complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_ERROR,.error=ESP_ERR_TIMEOUT});tick(&ctx);
+    assert(!s_uid[0]&&!s_qr[0]&&s_qr_box==QR_BOX_FAILED&&!s_poll_err_streak&&strstr(s_message,"请刷新重试"));
+    /* Re-arm an expired state so WR-UX-09c teardown assertions remain valid if any follow */
+    assert(gesture(&ctx,&e)==APP_REDRAW_PAGE&&starts[nstarts-1].job==WR_JOB_QR);
+    complete((weread_result_t){.job=WR_JOB_QR,.authenticated=false,.uid="qr-end",.qr_url="https://weread.qq.com/end"});tick(&ctx);
+    ctx.now_ms+=2000;tick(&ctx);complete((weread_result_t){.job=WR_JOB_POLL,.qr_state=WEREAD_QR_STATE_ERROR});tick(&ctx);
     puts("WR-UX-09c cache management UI & cover preservation verified");
 
     /* Iteration 2 regressions: s_direct_open missing-book wedge, SWIPE_U/D keyboard release, pager filtered & offline wifi_close */
