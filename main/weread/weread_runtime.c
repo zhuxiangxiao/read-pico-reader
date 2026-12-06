@@ -323,6 +323,9 @@ static esp_err_t connect_network(void) {
                 return ESP_ERR_INVALID_STATE;
             }
             s_owns_network = false;
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+            weread_client_set_radio_awake(false);
+#endif
             read_pico_transfer_cfg_t cfg={.mode=READ_PICO_TRANSFER_MODE_STA,.network_only=true,.cover_lookup=true};
             esp_err_t err=read_pico_transfer_start(&cfg);
             if(err==ESP_OK){started_here=true;s_owns_network=true;s_network_active=now_ms();}
@@ -1987,6 +1990,11 @@ static void consume_reader_result(void) {
         }
     }
     if (s_result.job == WR_JOB_CLOUD_SYNC) {
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+        const unsigned max_connect_timeouts = 2u;
+#else
+        const unsigned max_connect_timeouts = 1u;
+#endif
         if (s_result.error == ESP_OK) {
             s_reader.cloud_sync_failures = 0;
             s_reader.cloud_sync_connect_timeouts = 0;
@@ -2001,10 +2009,10 @@ static void consume_reader_result(void) {
                 s_reader.retry = (s_reader.state == WR_PROGRESS_PENDING);
             }
         } else if (s_reader.active && weread_auth_is_authenticated() && !weread_auth_is_expired() &&
-                   s_connect_timed_out && s_reader.cloud_sync_connect_timeouts < 1) {
+                   s_connect_timed_out && s_reader.cloud_sync_connect_timeouts < max_connect_timeouts) {
             ++s_reader.cloud_sync_connect_timeouts;
             s_reader.cloud_sync_pending = true;
-            s_reader.cloud_sync_retry_at = s_reader.last_tick + 3000u;
+            s_reader.cloud_sync_retry_at = s_reader.last_tick + (uint64_t)s_reader.cloud_sync_connect_timeouts * 3000u;
         } else if (s_reader.active && weread_auth_is_authenticated() && !weread_auth_is_expired() &&
                    !s_connect_timed_out &&
                    s_result.error != WEREAD_ERR_PURCHASE && s_result.error != WEREAD_ERR_SOLD_OUT &&
@@ -2733,6 +2741,27 @@ void weread_reader_commit_cloud_jump(const char *uri,bool committed){
     atomic_store(&s_live_pos,((uint64_t)jump->chapter_index<<32)|jump->chapter_offset);
     atomic_store(&s_live_valid,true);
 }
+static bool reader_fg_cooling(void) {
+    uint64_t fg_ms = atomic_load(&s_fg_input_ms);
+    uint64_t sys_now = fg_ms ? now_ms() : 0;
+    return fg_ms && sys_now >= fg_ms && sys_now - fg_ms < 800;
+}
+static bool try_dispatch_reader_note(uint64_t now, bool fg_cooling) {
+    bool pause_report = now >= s_reader.last_move && now - s_reader.last_move >= 8000 &&
+        now >= s_reader.pause_report_at && network_online_ready() && weread_auth_is_authenticated();
+    bool urgent_report = now >= s_reader.last_move && now - s_reader.last_move >= 1000 &&
+        now >= s_reader.report_at && weread_auth_is_authenticated() &&
+        (s_reader.urgent || s_reader.durable.pending_pages >= 10 || now >= s_reader.report_due);
+    if (s_reader.retry && !fg_cooling && (pause_report || urgent_report)) {
+        if (weread_runtime_start(WR_JOB_NOTE, s_reader.id, NULL)) {
+            s_reader.report_at = now + 15000;
+            s_reader.pause_report_at = now + 15000;
+            s_reader.urgent = false;
+        }
+        return true;
+    }
+    return false;
+}
 void weread_reader_tick(const char *uri, size_t chapter, uint32_t offset, unsigned percent,
     const char *summary, uint64_t now, bool active) {
     if (!book_path_is_weread(uri) || strcmp(s_reader.id, uri + 9)) return;
@@ -2787,27 +2816,18 @@ void weread_reader_tick(const char *uri, size_t chapter, uint32_t offset, unsign
     }
     bool bits_ready = book_cache_ready(s_reader.id);
     bool next_ready = bits_ready ? book_cache_bit(s_reader.id, chapter + 1) : ((s_reader.prefetch_mask & 1u) != 0);
+    bool fg_cooling = reader_fg_cooling();
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+    if (try_dispatch_reader_note(now, fg_cooling)) return;
+#endif
     if(!next_ready&&book_weread_uid(chapter+1)&&!s_reader.storage_blocked&&
         !book_cache_blocked(s_reader.id, chapter + 1)&&
         s_reader.prefetch_failures<3&&now>=s_reader.prefetch_retry&&weread_auth_is_authenticated()){
         (void)weread_runtime_start(WR_JOB_PREFETCH,s_reader.id,"1");return;
     }
-    uint64_t fg_ms = atomic_load(&s_fg_input_ms);
-    uint64_t sys_now = fg_ms ? now_ms() : 0;
-    bool fg_cooling = fg_ms && sys_now >= fg_ms && sys_now - fg_ms < 800;
-    bool pause_report = now >= s_reader.last_move && now - s_reader.last_move >= 8000 &&
-        now >= s_reader.pause_report_at && network_online_ready() && weread_auth_is_authenticated();
-    bool urgent_report = now >= s_reader.last_move && now - s_reader.last_move >= 1000 &&
-        now >= s_reader.report_at && weread_auth_is_authenticated() &&
-        (s_reader.urgent || s_reader.durable.pending_pages >= 10 || now >= s_reader.report_due);
-    if(s_reader.retry&&!fg_cooling&&(pause_report||urgent_report)){
-        if(weread_runtime_start(WR_JOB_NOTE,s_reader.id,NULL)){
-            s_reader.report_at=now+15000;
-            s_reader.pause_report_at=now+15000;
-            s_reader.urgent=false;
-        }
-        return;
-    }
+#if !(defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47)
+    if (try_dispatch_reader_note(now, fg_cooling)) return;
+#endif
     // 手动缓存不等翻页静止1秒，但前台输入冷却仍生效；关闭只停止新的派发，已启动章节照常完成。
     // Manual caching skips the1s idle-after-move window while foreground input still pauses it; turning it off only stops new dispatches.
     if(!s_reader.cache_forward&&now-s_reader.last_move<1000)return;
@@ -2842,6 +2862,17 @@ void weread_reader_flush(uint64_t now, bool stop) {
         book_cache_clear();weread_runtime_stop();
     }
 }
+#if defined(ESP_PLATFORM)
+static bool wifi_configured_ready(void) {
+    if (network_online_ready()) return true;
+    bool configured = false;
+    char ssid[33] = {0};
+    if (read_pico_transfer_get_saved_wifi(ssid, &configured) == ESP_OK) return configured;
+    read_pico_transfer_status_t st = {0};
+    read_pico_transfer_get_status(&st);
+    return st.wifi_configured;
+}
+#endif
 bool weread_reader_flush_for_lock(uint64_t now, uint32_t timeout_ms) {
     if (!s_reader.id[0]) {
         weread_runtime_cancel_join();
@@ -2862,19 +2893,7 @@ bool weread_reader_flush_for_lock(uint64_t now, uint32_t timeout_ms) {
         return true;
     }
 #if defined(ESP_PLATFORM)
-    bool wifi_ready = network_online_ready();
-    if (!wifi_ready) {
-        bool configured = false;
-        char ssid[33] = {0};
-        if (read_pico_transfer_get_saved_wifi(ssid, &configured) == ESP_OK)
-            wifi_ready = configured;
-        else {
-            read_pico_transfer_status_t st = {0};
-            read_pico_transfer_get_status(&st);
-            wifi_ready = st.wifi_configured;
-        }
-    }
-    if (!wifi_ready) {
+    if (!wifi_configured_ready()) {
         weread_runtime_cancel_join();
         return false;
     }
@@ -2953,8 +2972,13 @@ void weread_reader_end(uint64_t now) {
     if (weread_shelf_flush_counts() == ESP_OK) s_prefetch_dirty_count = 0;
     book_cache_clear();
     char exit_id[64] = {0};
+#if defined(ESP_PLATFORM) && defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+    bool exit_can_connect = wifi_configured_ready();
+#else
+    bool exit_can_connect = network_online_ready();
+#endif
     bool exit_note = s_reader.id[0] && !s_reader.save_failed && s_reader.retry &&
-        !weread_runtime_busy() && network_online_ready() && weread_auth_is_authenticated();
+        !weread_runtime_busy() && exit_can_connect && weread_auth_is_authenticated();
     if (exit_note) wr_copy(exit_id, sizeof(exit_id), s_reader.id);
     if(!s_reader.changed&&!s_reader.navigation_pending&&s_reader.active_ms<1000){
         memset(&s_reader,0,sizeof(s_reader));

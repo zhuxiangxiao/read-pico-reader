@@ -2249,9 +2249,10 @@ retry_acquire_ble: ;
         heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 100u * 1024u ||
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24u * 1024u ||
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < 16u * 1024u;
-    if (!cfg->network_only || low_internal || ble_forced) {
-        if (cfg->network_only) ESP_LOGW("transfer", "wifi network-only: release BLE for memory (internal free=%u forced=%d)",
-                                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (int)ble_forced);
+    if (!cfg->network_only || cfg->cover_lookup || low_internal || ble_forced) {
+        if (cfg->network_only) ESP_LOGW("transfer", "wifi network-only: release BLE for memory (internal free=%u cover=%d forced=%d)",
+                                        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                                        (int)cfg->cover_lookup, (int)ble_forced);
         const esp_err_t reserve=ble_pt_network_acquire();
         if(reserve!=ESP_OK){release_config();return reserve;}
         s_ble_network_reserved=true;
@@ -2299,17 +2300,18 @@ retry_acquire_ble: ;
     // User2026-11-11: rc111 background time/cloud sync can briefly hold internal RAM; the first
     // transfer start then fails to init the WiFi RX buffers and the UI reports "connection start
     // failed". Wait for those sessions to release memory and retry init a bounded number of times.
-    const size_t min_internal = 92u * 1024u;
-    const size_t min_largest = 24u * 1024u;
+    const size_t min_internal = cfg->network_only ? (64u * 1024u) : (92u * 1024u);
+    const size_t min_largest = cfg->network_only ? (16u * 1024u) : (24u * 1024u);
     // WiFi 静态RX缓冲需要连续的 DMA 可见内部内存；只看 free 不够，DMA 最大块也必须够。
     // Static WiFi RX buffers need a contiguous DMA-capable internal block, so bound that too.
-    const size_t min_dma_largest = 16u * 1024u;
-    const int64_t wait_deadline = esp_timer_get_time() + INT64_C(4000000);
+    const size_t min_dma_largest = cfg->network_only ? (12u * 1024u) : (16u * 1024u);
+    const int64_t wait_us = ble_forced ? 0 : (cfg->network_only ? INT64_C(400000) : INT64_C(4000000));
+    const int64_t wait_deadline = esp_timer_get_time() + wait_us;
     while ((heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_internal ||
             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < min_largest ||
             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA) < min_dma_largest) &&
            esp_timer_get_time() < wait_deadline) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(cfg->network_only ? 50 : 100));
     }
     const size_t pre_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t pre_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -2330,16 +2332,24 @@ retry_acquire_ble: ;
     transfer_s31_bulk_receive_config(&init, bulk_rx);
     if (cfg->cover_lookup) {
         transfer_s31_cover_receive_config(&init);
-        ESP_LOGI("transfer", "cover STA profile: RX/TX aggregation disabled");
+        if (cfg->network_only) {
+            if (init.static_rx_buf_num > 4) init.static_rx_buf_num = 4;
+            if (init.rx_ba_win > init.static_rx_buf_num) init.rx_ba_win = init.static_rx_buf_num;
+            if (init.tx_buf_type == 0 && init.static_tx_buf_num > 4) init.static_tx_buf_num = 4;
+        }
+        ESP_LOGI("transfer", "cover STA profile: RX/TX aggregation disabled rx=%d tx=%d ba=%d",
+                 init.static_rx_buf_num, init.static_tx_buf_num, init.rx_ba_win);
     }
     err = esp_wifi_init(&init);
-    for (int retry = 0; err != ESP_OK && retry < 3; ++retry) {
+    const int max_retries = cfg->network_only ? 2 : 3;
+    const TickType_t retry_delay = pdMS_TO_TICKS(cfg->network_only ? 100 : 250);
+    for (int retry = 0; err != ESP_OK && retry < max_retries; ++retry) {
         ESP_LOGW("transfer", "wifi init retry=%d err=%s internal free=%u largest=%u",
                  retry + 1, esp_err_to_name(err),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         (void)esp_wifi_deinit();
-        vTaskDelay(pdMS_TO_TICKS(250));
+        vTaskDelay(retry_delay);
         err = esp_wifi_init(&init);
     }
     if (err == ESP_ERR_NO_MEM && cfg->network_only && !s_ble_network_reserved && !ble_forced) {

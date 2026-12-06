@@ -243,6 +243,16 @@ static void test_throttle(const char *mode,html_text_t *first){
         // Each successful chapter handoff is urgent, including shortly after a successful previous ACK.
         assert(note_jobs==2&&!report_jobs&&progress_posts==2&&cloud_uid==50&&cloud_index==3);
         html_text_free(&next);
+    }else if(!strcmp(mode,"s31-note-priority")){
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+        for(unsigned page=1;page<=9;++page){
+            local_navigation(0,page,1000+page*1000,100);no_report();
+        }
+        // S31 prioritizes due WR_JOB_NOTE over uncached next-chapter WR_JOB_PREFETCH("1") once >=1000ms elapsed.
+        local_navigation(0,10,11000,100);
+        reading_tick(0,10,12001);
+        assert(note_jobs==1&&!report_jobs&&progress_posts==1&&!weread_chapter_cached("window_book",27));
+#endif
     }else{
         assert(!strcmp(mode,"throttle-closed"));local_navigation(0,4,2000,100);assert(!weread_runtime_idle(2500));no_report();
         weread_reader_end(2600);book_weread_close();assert(weread_runtime_idle(3000));assert(observe_result()==WR_JOB_REPORT);
@@ -265,7 +275,7 @@ int main(int argc,char **argv){
     html_text_t text={0};assert(book_weread_load(0,NULL,NULL,&text)==ESP_OK&&text.len>8);
     size_t chapter=0;uint32_t actual_version=0;assert(book_weread_commit_loaded(&chapter,&actual_version)==ESP_OK&&chapter==0&&actual_version==100);
     uint32_t raw=0;assert(book_weread_map(0,true,4,&raw)==ESP_OK);
-    if(!strncmp(mode,"throttle-",9)||!strcmp(mode,"exit-note-online")||!strcmp(mode,"cloud-turn-rebase")){test_throttle(mode,&text);return 0;}
+    if(!strncmp(mode,"throttle-",9)||!strcmp(mode,"exit-note-online")||!strcmp(mode,"cloud-turn-rebase")||!strcmp(mode,"s31-note-priority")){test_throttle(mode,&text);return 0;}
     if(!strcmp(mode,"qr-code-lengths")){
         weread_reader_end(1500);book_weread_close();
         static const size_t lengths[]={63u,64u,127u,128u};

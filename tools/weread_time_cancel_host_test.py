@@ -189,6 +189,11 @@ int main(void){
  // External stop while started_here relinquishes ownership immediately and returns ESP_ERR_INVALID_STATE.
  reset();mock_use_custom=true;wall=1800000000;mock_state=READ_PICO_TRANSFER_STOPPED;poll_stop_external=true;
  assert(connect_network()==ESP_ERR_INVALID_STATE&&mock_start_calls==1&&!mock_stop_calls&&!started&&!s_owns_network);
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+ // S31 在 STOPPED 启动 Wi-Fi 前先调用 weread_client_set_radio_awake(false) 清理残留连接池。
+ reset();mock_use_custom=true;wall=1800000000;mock_state=READ_PICO_TRANSFER_STOPPED;
+ assert(connect_network()==ESP_OK&&mock_start_calls==1&&mock_radio_awake_calls==2);
+#endif
  puts("PASS: production WeRead connect propagates its cancel/deadline and time failure; first TLS calibration retained");
 }
 '''
@@ -261,9 +266,12 @@ int main(void){struct sockaddr_in peer={0};
  puts("PASS: S31 async DNS cancel/2s cap, completion races, late callbacks and retry own separate references");
 }
 '''
-for name, unit in [('owner', OWNER), ('pico', PICO), ('connect', CONNECT), ('s31', S31), ('dns', DNS)]:
+for name, unit, extra_defs in [
+    ('owner', OWNER, []), ('pico', PICO, []), ('connect', CONNECT, []),
+    ('connect_s31', CONNECT, ['-DKIIKO_BOARD_METALIO47=1']), ('s31', S31, []), ('dns', DNS, [])
+]:
     source, binary = BUILD / f'{name}.c', BUILD / name
     source.write_text(unit)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
-                    '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', str(source), '-o', str(binary)], check=True)
+                    '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', *extra_defs, str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

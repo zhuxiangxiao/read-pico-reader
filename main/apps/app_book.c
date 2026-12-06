@@ -11015,7 +11015,11 @@ static void before_lock(app_ctx_t* ctx) {
     wr_chapter_cancel();
     if (book_path_is_weread(s_path)) {
         wr_reader_sample(ctx->now_ms, false);
+#if KIIKO_BOARD_METALIO47
+        (void)weread_reader_flush_for_lock(ctx->now_ms, 10500);
+#else
         (void)weread_reader_flush_for_lock(ctx->now_ms, 7500);
+#endif
         weread_runtime_cancel_join();
     }
     if(s_import_candidates&&book_import_running()){book_import_cancel();copy_text(s_batch_message,sizeof(s_batch_message),"导入已取消，原书架已保留");}

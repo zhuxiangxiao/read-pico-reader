@@ -510,7 +510,11 @@ static uint64_t client_now_ms(void) {
 }
 #if defined(ESP_PLATFORM)
 #define HTTP_POOL_SLOTS 2u
+#if defined(KIIKO_BOARD_METALIO47) && KIIKO_BOARD_METALIO47
+#define HTTP_POOL_IDLE_MS 25000u
+#else
 #define HTTP_POOL_IDLE_MS 40000u
+#endif
 typedef struct {
     esp_http_client_handle_t client;
     char host[128];
